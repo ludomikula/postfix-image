@@ -22,9 +22,11 @@ CERTS = WORK / "certs"
 
 IMAGE = "nxmail-postfix:test"
 TOOLS_IMAGE = "nxmail-postfix:tools"
+PREBUILT = os.environ.get("NXT_PREBUILT") == "1"  # test IMAGE and TOOLS_IMAGE as they are
 PYTHON = "python:3.14.11-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
 BUSYBOX_FROM = "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
 TRIVY = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+BLOCKING_SEVERITIES = ("CRITICAL", "HIGH")  # a finding of these fails t26 and so blocks a release
 POSTFIX = "nxt-postfix"
 
 NET_INT, NET_SUBMIT, NET_EXT = "nxtest-int", "nxtest-submit", "nxtest-ext"
@@ -1231,8 +1233,13 @@ def t25(_):
     sh("docker", "rmi", SHELL_IMAGE)
 
 
+def blocking_findings(findings):
+    """Ids of the critical and high vulnerabilities and secrets."""
+    return [f.get("VulnerabilityID") or f["RuleID"] for f in findings if f["Severity"] in BLOCKING_SEVERITIES]
+
+
 def t26(_):
-    """Vulnerability scan with a database downloaded beforehand."""
+    """Vulnerability scan with a database downloaded beforehand; critical and high findings fail."""
     cache = WORK / "trivy"
     cache.mkdir(exist_ok=True)
     base = ["docker", "run", "--rm", "-v", f"{cache}:/root/.cache/trivy", "-v", "/var/run/docker.sock:/var/run/docker.sock"]
@@ -1242,14 +1249,22 @@ def t26(_):
     report = json.loads(scan.stdout)
     meta = sh(*base, TRIVY, "version").stdout
     say("    " + meta.strip().replace("\n", "\n    "))
-    packages, findings = {}, []
+    packages, findings, secrets = {}, [], []
     for result in report.get("Results", []):
         packages[result.get("Type")] = len(result.get("Packages", []))
         findings += result.get("Vulnerabilities") or []
+        secrets += result.get("Secrets") or []
     say(f"    packages: {packages}")
     for f in findings:
         say(f"    FINDING {f['VulnerabilityID']} {f['PkgName']} {f['InstalledVersion']} -> {f.get('FixedVersion', '-')} {f['Severity']}")
     say(f"    findings: {len(findings)}")
+    for s in secrets:
+        say(f"    SECRET {s['RuleID']} {s['Severity']}")
+    blocking = blocking_findings(findings + secrets)
+    expect(not blocking, f"no critical or high finding: {blocking}")
+    sample = [{"VulnerabilityID": s, "Severity": s} for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")]
+    expect(blocking_findings(sample) == list(BLOCKING_SEVERITIES), "control: exactly critical and high findings block")
+    expect(blocking_findings([{"RuleID": "key", "Severity": "HIGH"}]) == ["key"], "control: a high secret blocks")
     expect(packages.get("alpine", 0) > 0, "Alpine packages detected")
     expect(packages.get("gobinary", 0) > 0, "the Go program detected")
     sh("docker", "build", "-q", "-t", "nxmail-postfix:nodb", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nRUN mkdir /empty && : > /empty/installed\nFROM {IMAGE}\nCOPY --from=b /empty/installed /lib/apk/db/installed\n")
@@ -1323,10 +1338,17 @@ BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10, t11, 
 ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29]
 
 
+def image_id(name):
+    return sh("docker", "image", "inspect", "-f", "{{.Id}}", name).stdout.strip()
+
+
 def setup():
     say("== setup")
-    sh("docker", "build", "-q", "-t", IMAGE, str(IMAGE_DIR))
-    sh("docker", "build", "-q", "--target", "builder", "-t", TOOLS_IMAGE, str(IMAGE_DIR))
+    if not PREBUILT:
+        sh("docker", "build", "-q", "-t", IMAGE, str(IMAGE_DIR))
+        sh("docker", "build", "-q", "--target", "builder", "-t", TOOLS_IMAGE, str(IMAGE_DIR))
+    for image in (IMAGE, TOOLS_IMAGE):
+        say(f"  {image} {image_id(image)}")
     teardown()
     for d in (HOST, OVERRIDE, SECRETS / "tls", CERTS):
         d.mkdir(parents=True, exist_ok=True)

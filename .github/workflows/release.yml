@@ -1,0 +1,25 @@
+# Looks for a new Postfix package every day and rebuilds every week for fixes in the other packages. See release-image.yml.
+name: Release
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+    - cron: "47 5 * * 0" # weekly: force, see the job below
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild and publish even if this version is already published
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: ./.github/workflows/release-image.yml
+    with:
+      force: ${{ inputs.force || github.event.schedule == '47 5 * * 0' }}
+    secrets:
+      DOCKER_LOGIN: ${{ secrets.DOCKER_LOGIN }}
+      DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
