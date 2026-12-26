@@ -3,6 +3,7 @@
 #   ./run.sh                 everything
 #   ./run.sh t01 t05         only these tests
 #   KEEP=1 ./run.sh t01      leave the containers running for inspection
+#   NXT_PREBUILT=1 ./run.sh  test the existing nxmail-postfix:test and :tools, do not rebuild them
 set -eu
 cd "$(dirname "$0")"
 exec python3 run.py "$@"

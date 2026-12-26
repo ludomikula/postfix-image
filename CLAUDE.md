@@ -1,0 +1,85 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+A hardened Postfix image on `scratch`, plus `postfix-init`, the Go program that is its entrypoint.
+
+Read `README.md` for behaviour (variables, listeners, mounts, exit codes, overrides).
+
+## Commands
+
+Go is run in a container, not on the host.
+
+```sh
+docker pull alpine:latest && docker build --no-cache-filter builder -t nxmail-postfix:dev .    # gofmt check, go vet, unit tests, image
+
+python3 ci/test_release.py && python3 ci/test_scripts.py    # release tooling (on the host, needs jq)
+
+# unit tests and lint without building the image
+docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOLCHAIN=local \
+  -v "$PWD/init:/src" -w /src \
+  golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+  sh -c 'gofmt -l . && go vet ./... && go test -cover ./...'
+
+# one unit test
+docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOLCHAIN=local \
+  -v "$PWD/init:/src" -w /src \
+  golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa \
+  go test -v -run '^TestMasterFields$' ./...
+
+tests/run.sh               # integration suite, about 48 minutes: run in the background
+tests/run.sh t08 t29       # selected tests
+NXT_PREBUILT=1 tests/run.sh   # test the existing :test and :tools images
+KEEP=1 tests/run.sh t08    # leave the containers up
+
+sudo ./prepare-host.sh /srv/mail    # host directories of a deployment
+```
+
+Integration suite:
+
+- Watch the log for lines starting `  FAIL` and for `failed check`.
+- Test names are matched exactly (`t07` does not run `t07a`). A name that matches nothing runs no test and still reports 0 failed, so check that the `== tNN` header appears.
+- Only one run at a time: container names, the Compose project `nxtest`, subnets and `nxmail-postfix:*` tags are fixed.
+
+## Architecture
+
+`Dockerfile` has four stages: `init-build` (the Go program), `builder` (Alpine with Postfix; also the tools image for queue commands and tests), `rootfs` (`assemble.sh` copies the runtime files one by one) and `runtime` (`scratch`). A file is in the image only if `assemble.sh` copies it; daemons are named in its `DAEMONS` list, libraries are found with `ldd`, and run-time plugins that `ldd` cannot see are listed explicitly. `.dockerignore` is an allowlist (`init/`, `assemble.sh`), so a new build input must be added there.
+
+### Releases (`.github/workflows/`, `ci/`)
+
+`release.yml` (daily, weekly forced, manual) calls `release-image.yml`: check, build, test, then publish or repair. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images. The workflow runs both unit test files before anything else. A commit is published by the next weekly run, or at once with `force`.
+
+### `postfix-init` (`init/`)
+
+`prepare()` in `main.go` is the single pipeline behind both `start` and `check`:
+
+1. `settings.go`: read and validate the `POSTFIX_*` environment.
+2. `overrides.go`: parse `/override/main.cf` and `master.cf`.
+3. `render.go`: execute the embedded `config/*.tmpl`, once plain and once with overrides merged.
+4. `postfix.go`: read the *effective* configuration back with `postconf`; later checks use that, not the settings, so overrides are covered.
+5. `checks.go`: programs, secrets, certificates; only when starting, also directory layout, trusted clients, resolver and port binding.
+6. `postfix.go`: trial-run every daemon, then `master -t` (in `check` mode against an empty queue, so a running Postfix is not disturbed).
+7. `warnings.go`: compare the plain and overridden effective configurations.
+
+`start` then `exec`s `master`; `healthcheck` (`health.go`) is a separate mode. Everything external (environment, command runner, listen, clock, paths in `layout`) comes in through the `system` struct so that unit tests replace it.
+
+Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must not show override values: they pass through `redactor`.
+
+### Changes that span files
+
+- New variable: constant, `Settings` field, `allVariables()` and `loadSettings` in `settings.go`; `renderData` in `render.go` and the template; README table; unit and integration tests.
+- New socket or host directory: also `prepare-host.sh`, `layout` and its check in `checks.go`, group ids in the `Dockerfile` and `assemble.sh`.
+- A new executable or library in the image: also `EXECUTABLES` or `LIBRARIES` in `tests/run.py`, which test t25 compares with the image.
+- A parameter that guards something: add it to the lists in `warnings.go`, which also decide what `postconf -x` is asked for.
+- The Alpine base and its packages follow the latest stable release and are not pinned. The other image digests stay pinned and are repeated in `Dockerfile`, `tests/run.py`, `tests/compose.yml` and this file.
+
+### Tests (`tests/`)
+
+`run.py` builds the image, starts the peers from `compose.yml` on internal networks and drives Postfix with `client.py`. `peers/peers.py` stands in for the milter, policy service, token introspection and outside mail servers. `t01` to `t12` run over TCP and again over UNIX sockets (the `transport` argument). Controls remove one guard, mostly through an override, to prove a test can fail. New tests go into `BOTH_TRANSPORTS` or `ONCE`.
+
+## Constraints
+
+- The image holds no other service and no shell. Ask before adding anything to it.
+- Port numbers are not configurable.
+- The build fails on unformatted Go and on any function with 0 % coverage except `main` and `execMaster`.
+- Do not remove the long `MAIL_LOGTAG` preset for the trial run (`init/postfix.go`): without it start-up fails intermittently.

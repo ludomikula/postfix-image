@@ -1,16 +1,20 @@
 # Postfix image
 
-Postfix 3.11.8 on `scratch`: no shell, no package manager, no other service. It
+Postfix from the latest stable Alpine on `scratch`: no shell, no package manager, no other service. It
 receives internet mail on 25, takes logged-in submission on 587 and 465, takes
 mail from local services over TCP or a UNIX socket, looks accounts up in
 PostgreSQL, hands every message to a milter, delivers over LMTP and sends
 outbound mail directly or through a relay.
 
 ```sh
-docker build -t nxmail-postfix .        # the runtime image
+docker pull ludomikula/postfix          # the published image, see "Releases"
+docker pull alpine:latest && docker build --no-cache-filter builder -t nxmail-postfix .
 sudo ./prepare-host.sh /srv/mail        # host directories, once
 tests/run.sh                            # integration tests
 ```
+
+Without the `docker pull` a build takes the `alpine:latest` that is already there,
+and without `--no-cache-filter builder` it reuses the packages of the last build.
 
 The unit tests of the start-up program run during the build; a failing test or
 an untested function (`main` and `execMaster` excepted) stops it.
@@ -258,7 +262,16 @@ smtpd_sender_restrictions = check_sender_access mysql:/run/secrets/mysql.cf
 | change a variable or override | `check`, then recreate the container |
 | list or delete queued mail | `docker build --target builder -t postfix-tools .`, then `docker run --rm -it -v /srv/mail/queue:/var/spool/postfix postfix-tools postqueue -p` or `postsuper -d <id>` |
 
-The tools image has a shell and is not part of the Postfix image. Logs go to
+The tools image has a shell and is not part of the Postfix image. It must hold the
+same Postfix version as the running one. Compare them with their package revision
+(`postconf mail_version` does not show the `-r0`):
+
+```sh
+docker compose cp postfix:/lib/apk/db/installed - | tar -xO | grep -A1 '^P:postfix$'
+docker run --rm postfix-tools apk list --installed postfix
+```
+
+Logs go to
 stdout. Stopping cuts open sessions; accepted mail stays in the queue.
 
 ## Blocklists
@@ -295,13 +308,43 @@ these; the milter does.
 - A queued message is returned after 7 days; the age is checked after a failed
   attempt.
 
+## Releases
+
+The workflow `Release` publishes `ludomikula/postfix` (linux/amd64) from the
+`main` branch. It builds, runs the whole test suite on that image and pushes that
+same image.
+
+| Tag | Moves when |
+|---|---|
+| `3.11.8-r0` | a forced or weekly run rebuilds that version |
+| `3.11.8` | a new package revision or a rebuild |
+| `latest` | a newer version or a rebuild of the newest one; never to a lower version |
+
+For an image that never changes, use its digest.
+
+- Every day it publishes if Alpine offers a Postfix package newer than every
+  published one. Every Sunday it rebuilds and replaces the current version, which picks
+  up fixes in the other packages.
+- A commit to this repository publishes nothing by itself before the next weekly
+  run. To publish it now: `gh workflow run release.yml -f force=true`.
+- A critical or high finding of the vulnerability scan (t26) stops publishing,
+  also when no fixed package exists yet, and also fails `tests/run.sh`.
+- Docker Hub sets one tag at a time. If a push stops half-way, the next run sets
+  the other tags, as long as Alpine still offers that version.
+- Nothing but this workflow may write to the repository on Docker Hub.
+- It needs the repository secrets `DOCKER_LOGIN` and `DOCKER_TOKEN`.
+- GitHub switches scheduled workflows off after 60 days without repository
+  activity and no run fails then. Turn it on again with
+  `gh workflow enable release.yml`.
+
 ## Tests
 
 `tests/run.sh` builds the image, starts PostgreSQL, Dovecot, a resolver and small
 stand-ins on internal networks (nothing is published, no mail or DNS query leaves
 the host), runs the integration tests over TCP and over sockets, and
 searches all output for the test passwords. `tests/run.sh t05 t07` runs some of
-them; `KEEP=1` leaves the containers up.
+them; `KEEP=1` leaves the containers up. `NXT_PREBUILT=1` tests the existing
+`nxmail-postfix:test` and `nxmail-postfix:tools` and rebuilds neither.
 
 Not tested by it: the client address seen through a published port (publish 25 on
 a private address, connect from a second machine and read the log), real
