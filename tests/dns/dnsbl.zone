@@ -1,0 +1,9 @@
+$ORIGIN dnsbl.test.
+@ 1 IN SOA ns. root. 1 1 1 1 1
+@ 1 IN NS ns.
+; listed client 10.231.63.66
+66.63.231.10 1 IN A 127.0.0.2
+; a resolver-was-refused answer, which must not count as listed (10.231.63.67)
+67.63.231.10 1 IN A 127.255.255.254
+; listed, used over STARTTLS (10.231.63.68)
+68.63.231.10 1 IN A 127.0.0.2

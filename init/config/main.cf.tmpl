@@ -1,0 +1,89 @@
+compatibility_level = 3.11
+maillog_file = /dev/stdout
+queue_directory = {{.QueueDir}}
+data_directory = {{.DataDir}}
+command_directory = /usr/sbin
+daemon_directory = /usr/libexec/postfix
+meta_directory = /usr/share/postfix-meta
+shlib_directory = /usr/lib/postfix
+mail_owner = postfix
+setgid_group = postdrop
+inet_protocols = {{.InetProtocols}}
+
+myhostname = {{.S.Hostname}}
+smtpd_banner = $myhostname ESMTP
+mydestination =
+local_recipient_maps =
+local_transport = error:local delivery is disabled
+alias_maps =
+alias_database =
+mynetworks =
+relay_domains =
+parent_domain_matches_subdomains =
+
+virtual_mailbox_domains = proxy:pgsql:{{.ConfigDir}}/pgsql-domains.cf
+virtual_mailbox_maps = proxy:pgsql:{{.ConfigDir}}/pgsql-mailboxes.cf
+virtual_alias_maps = inline:{ { postmaster = {{.S.Postmaster}} } }, proxy:pgsql:{{.ConfigDir}}/pgsql-aliases.cf
+virtual_alias_domains =
+smtpd_sender_login_maps = proxy:pgsql:{{.ConfigDir}}/pgsql-sender-owners.cf
+service_sender_domains = proxy:pgsql:{{.ConfigDir}}/pgsql-sender-domains.cf
+proxy_read_maps = $virtual_mailbox_domains $virtual_mailbox_maps $virtual_alias_maps $smtpd_sender_login_maps $service_sender_domains
+virtual_transport = lmtp:{{.S.LMTPTarget}}
+virtual_mailbox_limit = 0
+# A backend whose container is stopped disappears from DNS. That means "not there
+# yet", not "does not exist": keep the mail instead of bouncing it (5.4.4).
+lmtp_delivery_status_filter = regexp:{ { /^5(\.4\.4 .*)/ 4$${1} } }
+
+smtpd_helo_required = yes
+disable_vrfy_command = yes
+smtpd_discard_ehlo_keywords = etrn, silent-discard
+smtpd_etrn_restrictions = reject
+smtpd_forbid_bare_newline = reject
+smtpd_forbid_bare_newline_exclusions =
+smtpd_forbid_unauth_pipelining = yes
+smtpd_relay_restrictions = reject_unauth_destination
+smtpd_recipient_restrictions ={{if .S.PolicyTarget}} check_policy_service {{.S.PolicyTarget}}{{end}}
+smtpd_milters = {{.S.MilterTarget}}
+milter_default_action = tempfail
+
+smtpd_tls_chain_files = {{.S.TLSChain}}
+smtpd_tls_security_level = may
+smtpd_tls_protocols = >=TLSv1.2
+smtpd_tls_mandatory_protocols = >=TLSv1.2
+smtp_tls_protocols = >=TLSv1.2
+smtp_tls_mandatory_protocols = >=TLSv1.2
+lmtp_tls_protocols = >=TLSv1.2
+lmtp_tls_mandatory_protocols = >=TLSv1.2
+smtp_tls_CAfile = {{.S.RelayCA}}
+{{- if .S.Relayhost}}
+relayhost = {{.S.Relayhost}}
+smtp_tls_security_level = {{.S.RelayTLSLevel}}
+# All outbound mail goes to the configured relay, so the same applies to it.
+smtp_delivery_status_filter = $lmtp_delivery_status_filter
+{{- else}}
+relayhost =
+smtp_tls_security_level = may
+{{- end}}
+{{- if .S.RelayPassword}}
+smtp_sasl_auth_enable = yes
+smtp_sasl_password_maps = texthash:{{.S.RelayPassword}}
+smtp_sasl_tls_verified_security_options = noanonymous
+{{- end}}
+{{- if .S.SASLTarget}}
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = {{.S.SASLTarget}}
+{{- end}}
+
+message_size_limit = {{.S.SizeLimit}}
+maximal_queue_lifetime = {{.S.QueueLifetime}}
+bounce_queue_lifetime = {{.S.QueueLifetime}}
+smtpd_client_connection_rate_limit = {{.S.RateConn}}
+smtpd_client_message_rate_limit = {{.S.RateMsg}}
+smtpd_client_recipient_rate_limit = {{.S.RateRcpt}}
+smtpd_client_auth_rate_limit = {{.S.RateAuth}}
+
+postscreen_access_list = {{.AccessList}}
+postscreen_greet_action = enforce
+postscreen_dnsbl_action = enforce
+postscreen_dnsbl_sites = {{.DNSBLSites}}
+postscreen_dnsbl_threshold = {{.S.DNSBLThreshold}}

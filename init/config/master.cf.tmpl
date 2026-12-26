@@ -1,0 +1,74 @@
+25         inet  n  -  n  -  1  postscreen
+smtpd      pass  -  -  n  -  -  smtpd
+dnsblog    unix  -  -  n  -  0  dnsblog
+tlsproxy   unix  -  -  n  -  0  tlsproxy
+{{- if .S.ServiceListener}}
+{{.ServiceAddr}}:2525 inet n - n - - smtpd
+  -o syslog_name=postfix/service
+  -o milter_macro_daemon_name=service
+  -o { mynetworks = {{.ServiceClients}} }
+  -o { smtpd_client_restrictions = check_client_access inline:{ { .{{.S.ServiceNetwork}} = permit_mynetworks } }, reject }
+  -o { smtpd_relay_restrictions = permit_mynetworks, reject }
+  -o { smtpd_sender_restrictions = check_sender_access $service_sender_domains, reject }
+{{- end}}
+{{- if .S.StatsSocket}}
+# The queue listing alone, in a directory of its own for a monitoring group.
+{{.StatsSocket}} unix n - n - - showq
+{{- end}}
+{{- if .S.ServiceSocket}}
+{{.ServiceSocket}} unix n - n - - smtpd
+  -o syslog_name=postfix/service-socket
+  -o milter_macro_daemon_name=service-socket
+  -o { mynetworks = 127.0.0.1 [::1] }
+  -o { smtpd_client_restrictions = permit_mynetworks, reject }
+  -o { smtpd_relay_restrictions = permit_mynetworks, reject }
+  -o { smtpd_sender_restrictions = check_sender_access $service_sender_domains, reject }
+{{- end}}
+{{- if .S.Submission}}
+587 inet n - n - - smtpd
+  -o syslog_name=postfix/submission
+  -o milter_macro_daemon_name=submission
+  -o smtpd_tls_security_level=encrypt
+{{- template "login" .}}
+465 inet n - n - - smtpd
+  -o syslog_name=postfix/submissions
+  -o milter_macro_daemon_name=submissions
+  -o smtpd_tls_wrappermode=yes
+{{- template "login" .}}
+{{- end}}
+{{- if .S.SubmissionSocket}}
+{{.SubmissionSocket}} unix n - n - - smtpd
+  -o syslog_name=postfix/submission-socket
+  -o milter_macro_daemon_name=submission-socket
+  -o smtpd_tls_security_level=none
+  -o smtpd_tls_auth_only=no
+  -o smtpd_sasl_auth_enable=yes
+  -o line_length_limit=12288
+  -o { smtpd_relay_restrictions = permit_sasl_authenticated, reject }
+  -o { smtpd_sender_restrictions = check_sender_access inline:{ { <> = reject } }, reject_sender_login_mismatch }
+{{- end}}
+cleanup    unix  n  -  n  -     0  cleanup
+qmgr       unix  n  -  n  300   1  qmgr
+tlsmgr     unix  -  -  n  1000? 1  tlsmgr
+rewrite    unix  -  -  n  -     -  trivial-rewrite
+bounce     unix  -  -  n  -     0  bounce
+defer      unix  -  -  n  -     0  bounce
+trace      unix  -  -  n  -     0  bounce
+proxymap   unix  -  -  n  -     -  proxymap
+proxywrite unix  -  -  n  -     1  proxymap
+smtp       unix  -  -  n  -     -  smtp
+relay      unix  -  -  n  -     -  smtp
+showq      unix  n  -  n  -     -  showq
+error      unix  -  -  n  -     -  error
+retry      unix  -  -  n  -     -  error
+lmtp       unix  -  -  n  -     -  lmtp
+anvil      unix  -  -  n  -     1  anvil
+scache     unix  -  -  n  -     1  scache
+postlog    unix-dgram n - n - 1 postlogd
+{{- define "login"}}
+  -o smtpd_tls_auth_only=yes
+  -o smtpd_sasl_auth_enable=yes
+  -o line_length_limit=12288
+  -o { smtpd_relay_restrictions = permit_sasl_authenticated, reject }
+  -o { smtpd_sender_restrictions = check_sender_access inline:{ { <> = reject } }, reject_sender_login_mismatch }
+{{- end}}

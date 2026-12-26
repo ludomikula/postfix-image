@@ -1,0 +1,5 @@
+$ORIGIN remote.test.
+@ 1 IN SOA ns. root. 1 1 1 1 1
+@ 1 IN NS ns.
+@ 1 IN MX 10 mx
+mx 1 IN A 10.231.63.30

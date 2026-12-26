@@ -1,0 +1,90 @@
+# Peers and networks for tests/run.sh. All networks are internal: nothing is
+# published and no mail or DNS query leaves the host.
+name: nxtest
+networks:
+  int:
+    name: nxtest-int
+    internal: true
+    ipam: {config: [{subnet: 10.231.61.0/24, gateway: 10.231.61.1, ip_range: 10.231.61.128/25}]}
+  submit:
+    name: nxtest-submit
+    internal: true
+    ipam: {config: [{subnet: 10.231.62.0/24, gateway: 10.231.62.1, ip_range: 10.231.62.128/25}]}
+  ext:
+    name: nxtest-ext
+    internal: true
+    ipam: {config: [{subnet: 10.231.63.0/24, gateway: 10.231.63.1, ip_range: 10.231.63.128/25}]}
+  pub:          # documentation range: not private, and it leads nowhere
+    name: nxtest-pub
+    internal: true
+    ipam: {config: [{subnet: 203.0.113.0/24, gateway: 203.0.113.1}]}
+
+services:
+  postgres:
+    image: postgres:18.7-trixie@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    environment:
+      POSTGRES_PASSWORD: test-superuser-password
+      # Without this every client of the shared socket is trusted.
+      POSTGRES_INITDB_ARGS: --auth=scram-sha-256
+    command: ["-c", "unix_socket_directories=/var/run/postgresql,/run/mail-pg", "-c", "unix_socket_permissions=0770"]
+    volumes:
+      - ./postgres:/docker-entrypoint-initdb.d:ro
+      - ${NXT_WORK}/host/run/pg:/run/mail-pg
+    networks: [int]
+  dovecot:
+    image: dovecot/dovecot:2.4.5@sha256:9d18926dae1304cc7daff288c62bb85dbb438375bfa52ee025c47d6eed1863bd
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [SYS_CHROOT]
+    tmpfs: ["/run/dovecot:uid=1000", "/srv/vmail:uid=1000", "/tmp"]
+    volumes:
+      - ./dovecot:/etc/dovecot:ro
+      - ${NXT_WORK}/host/run/lmtp:/run/mail/lmtp
+      - ${NXT_WORK}/host/run/sasl:/run/mail/sasl
+    networks: [int]
+  peers:
+    image: python:3.14.11-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193
+    user: "1500:1500"
+    sysctls: {net.ipv4.ip_unprivileged_port_start: "0"}
+    command: ["python3", "-I", "-u", "/peers/peers.py"]
+    volumes:
+      - ./peers:/peers:ro
+      - ${NXT_WORK}/certs:/certs:ro
+      - ${NXT_WORK}/host/run/milter:/run/mail/milter
+      - ${NXT_WORK}/host/run/policy:/run/mail/policy
+    networks:
+      int: {}
+      submit: {}   # Compose creates a network only if a service uses it
+      ext: {ipv4_address: 10.231.63.30}
+  dns:
+    image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+    command: ["-conf", "/zones/Corefile"]
+    volumes: ["./dns:/zones:ro"]
+    networks:
+      int: {ipv4_address: 10.231.61.53}
+  dns-public:
+    image: coredns/coredns:1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+    command: ["-conf", "/zones/Corefile"]
+    volumes: ["./dns:/zones:ro"]
+    networks:
+      pub: {ipv4_address: 203.0.113.53}
+  mysql:        # only for the lookup test
+    image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea   # 8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: test-superuser-password
+      MYSQL_DATABASE: mail
+      MYSQL_USER: postfix
+      MYSQL_PASSWORD: test-mysql-password
+    # The client library in the image verifies the server certificate.
+    command: ["--ssl-ca=/certs/mysql.pem.crt", "--ssl-cert=/certs/mysql.pem", "--ssl-key=/certs/mysql.pem"]
+    volumes: ["./mysql:/docker-entrypoint-initdb.d:ro", "${NXT_WORK}/certs:/certs:ro"]
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on a socket only.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-ptest-superuser-password"]
+      interval: 2s
+      retries: 150   # a first start can take minutes on a busy host
+    networks: [int]
+  ldap:         # only for the lookup test
+    build: ./ldap
+    image: nxtest-ldap
+    networks: [int]

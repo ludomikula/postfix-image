@@ -1,0 +1,43 @@
+package main
+
+import "fmt"
+
+// Exit codes. Each one stands for one class of start-up failure.
+const (
+	ExitOK                = 0
+	ExitUnhealthy         = 1
+	ExitUsage             = 2
+	ExitMissingVariable   = 10
+	ExitInvalidValue      = 11
+	ExitPostfixRejected   = 12
+	ExitUnsafeClient      = 13
+	ExitSecretUnusable    = 14
+	ExitRuntimeLayout     = 15
+	messagePrefix         = "postfix-init: "
+	warningPrefix         = "WARNING: "
+	overrideValueRedacted = "(value not shown)"
+)
+
+// initError carries the exit code together with the message.
+type initError struct {
+	code int
+	msg  string
+}
+
+func (e *initError) Error() string { return e.msg }
+
+func fail(code int, format string, args ...any) error {
+	return &initError{code: code, msg: fmt.Sprintf(format, args...)}
+}
+
+// exitCode returns the code to leave with for err. An error without a code is a
+// layout problem: it is always the result of an unexpected file system failure.
+func exitCode(err error) int {
+	if err == nil {
+		return ExitOK
+	}
+	if e, ok := err.(*initError); ok {
+		return e.code
+	}
+	return ExitRuntimeLayout
+}

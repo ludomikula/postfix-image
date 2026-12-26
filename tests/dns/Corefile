@@ -1,0 +1,14 @@
+dnsbl.test:53 {
+  log
+  file /zones/dnsbl.zone
+}
+remote.test:53 {
+  log
+  file /zones/remote.zone
+}
+.:53 {
+  log
+  template ANY ANY {
+    rcode NXDOMAIN
+  }
+}

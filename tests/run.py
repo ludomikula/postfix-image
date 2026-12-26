@@ -1,0 +1,1398 @@
+"""Test driver: builds the image, starts the peers and checks Postfix.
+
+Every check prints the SMTP dialogue it relies on. Controls remove one guard to
+show that a test can fail. Secrets are searched for in all output at the end.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+IMAGE_DIR = HERE.parent
+WORK = HERE / "work"
+HOST = WORK / "host"
+OVERRIDE = WORK / "override"
+SECRETS = WORK / "secrets"
+CERTS = WORK / "certs"
+
+IMAGE = "nxmail-postfix:test"
+TOOLS_IMAGE = "nxmail-postfix:tools"
+PYTHON = "python:3.14.11-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
+BUSYBOX_FROM = "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
+TRIVY = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
+POSTFIX = "nxt-postfix"
+
+NET_INT, NET_SUBMIT, NET_EXT = "nxtest-int", "nxtest-submit", "nxtest-ext"
+ADDR = {NET_INT: "10.231.61.10", NET_SUBMIT: "10.231.62.10", NET_EXT: "10.231.63.10"}
+GATEWAY_SUBMIT = "10.231.62.1"
+TRUSTED_CLIENT = "10.231.62.20"
+UNTRUSTED_CLIENT = "10.231.62.21"
+DNS_ADDR = "10.231.61.53"
+NET_PUB, PUB_ADDR, PUB_DNS = "nxtest-pub", "203.0.113.10", "203.0.113.53"
+SHELL_IMAGE = "nxmail-postfix:busybox"
+
+LOGIN_PASSWORD = "test-login-password"
+DB_PASSWORD = "test-db-password"
+RELAY_PASSWORD = "test-relay-password"
+MARKER = "MARKERinlineSecret"
+TOKEN = "good-token-SECRETVALUE"
+MYSQL_PASSWORD, LDAP_PASSWORD = "test-mysql-password", "test-ldap-password"  # compose.yml, ldap/slapd.conf
+
+ANN, BOB = "ann@example.test", "bob@example.test"
+OUTSIDE = "someone@remote.test"
+CLIENTS_GID, SUBMISSION_GID, STATS_GID = "10030", "10031", "10032"
+LONG_LOG_NAME = 5000  # far longer than any real log name
+HUNG = "neither started nor exited"
+CAPABILITIES = ["SETUID", "SETGID", "DAC_OVERRIDE"]
+
+FAILURES = []
+TRANSCRIPT = []
+NEXT_EXT_IP = [100]
+
+
+def say(text=""):
+    print(text, flush=True)
+    TRANSCRIPT.append(str(text))
+
+
+def sh(*args, check=True, quiet=True, stdin=None):
+    done = subprocess.run(args, capture_output=True, text=True, input=stdin, timeout=900)
+    TRANSCRIPT.append(done.stdout + done.stderr)
+    if check and done.returncode != 0:
+        raise RuntimeError(f"{' '.join(args)}\n{done.stdout}\n{done.stderr}")
+    if not quiet:
+        say((done.stdout + done.stderr).rstrip())
+    return done
+
+
+def expect(condition, message):
+    if condition:
+        say(f"  ok   {message}")
+    else:
+        say(f"  FAIL {message}")
+        FAILURES.append(message)
+
+
+def compose(*args, **kw):
+    return sh("docker", "compose", "-f", str(HERE / "compose.yml"), *args, **kw)
+
+
+def as_root(script, *mounts):
+    """Runs a shell script as root in the builder image, for chown and clean-up."""
+    args = ["docker", "run", "--rm", "--network", "none", "-v", f"{WORK}:/work", *mounts, TOOLS_IMAGE, "sh", "-c", script]
+    return sh(*args)
+
+
+def make_certificate(path, name, days=5):
+    """Writes a self-signed key and certificate. days=-1 gives an expired one."""
+    key, cert, request, names = (f"{path}.{ext}" for ext in ("key", "crt", "csr", "ext"))
+    sh("openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", key,
+       "-out", request, "-subj", f"/CN={name}")
+    Path(names).write_text(f"subjectAltName=DNS:{name}\n")
+    # "x509 -req" accepts a negative number of days, "req -x509" does not.
+    sh("openssl", "x509", "-req", "-in", request, "-key", key, "-extfile", names, "-days", str(days), "-out", cert)
+    Path(path).write_text(Path(key).read_text() + Path(cert).read_text())
+    os.unlink(key)
+    return cert
+
+
+# ----- the Postfix container -------------------------------------------------
+
+def base_env(transport):
+    unix = transport == "unix"
+    env = {
+        "POSTFIX_HOSTNAME": "mx.example.test",
+        "POSTFIX_POSTMASTER": ANN,
+        "POSTFIX_DB_URI": "postgresql://postfix_ro@/mail?host=/run/mail/pg" if unix
+        else "postgresql://postfix_ro@postgres:5432/mail",
+        "POSTFIX_LMTP_TARGET": "unix:/run/mail/lmtp/lmtp.sock" if unix else "inet:dovecot:3124",
+        "POSTFIX_MILTER_TARGET": "unix:/run/mail/milter/milter.sock" if unix else "inet:peers:9001",
+        "POSTFIX_SASL_TARGET": "unix:/run/mail/sasl/auth.sock" if unix else "inet:dovecot:3659",
+        "POSTFIX_POLICY_TARGET": "unix:/run/mail/policy/policy.sock" if unix else "inet:peers:9002",
+        "POSTFIX_SERVICE_SOCKET": "on",
+        "POSTFIX_SUBMISSION_SOCKET": "on",
+        "POSTFIX_SERVICE_ADDR": ADDR[NET_SUBMIT],
+        "POSTFIX_SERVICE_CLIENTS": TRUSTED_CLIENT,
+        "POSTFIX_SERVICE_NETWORK": NET_SUBMIT,
+        "POSTFIX_DNSBL_SITES": "dnsbl.test=127.0.0.[2..11]*3",
+        # Many tests share a client address; t16 checks the limits themselves.
+        "POSTFIX_RATE_CONN_PER_MIN": "1000",
+        "POSTFIX_RATE_MSG_PER_MIN": "1000",
+        "POSTFIX_RATE_RCPT_PER_MIN": "1000",
+        "POSTFIX_RATE_AUTH_PER_MIN": "1000",
+    }
+    return env
+
+
+TUNING = "minimal_backoff_time = 2s\nmaximal_backoff_time = 2s\nqueue_run_delay = 2s\n"
+
+
+def set_override(main="", master=""):
+    OVERRIDE.mkdir(exist_ok=True)
+    (OVERRIDE / "main.cf").write_text(TUNING + main)
+    target = OVERRIDE / "master.cf"
+    if master:
+        target.write_text(master)
+    elif target.exists():
+        target.unlink()
+
+
+def run_args(env, mounts=None, caps=None, dns=DNS_ADDR, extra=(), etc=None):
+    args = ["--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"]
+    for cap in CAPABILITIES if caps is None else caps:
+        args += ["--cap-add", cap]
+    args += ["-v", f"{etc}:/etc/postfix"] if etc else ["--tmpfs", "/etc/postfix:size=1m,mode=755"]
+    args += ["--health-interval", "3s", "--health-retries", "2",
+             "--health-start-period", "2s"]
+    if dns:
+        args += ["--dns", dns]
+    default_mounts = {
+        "/var/spool/postfix": f"{HOST}/queue",
+        "/var/lib/postfix": f"{HOST}/data",
+        "/override": f"{OVERRIDE}:ro",
+        "/run/secrets": f"{SECRETS}:ro",
+        "/run/mail/pg": f"{HOST}/run/pg:ro",
+        "/run/mail/lmtp": f"{HOST}/run/lmtp:ro",
+        "/run/mail/sasl": f"{HOST}/run/sasl:ro",
+        "/run/mail/milter": f"{HOST}/run/milter:ro",
+        "/run/mail/policy": f"{HOST}/run/policy:ro",
+    }
+    default_mounts.update(mounts or {})
+    for inside, outside in default_mounts.items():
+        if outside is not None:
+            args += ["-v", outside.replace(":ro", "") + ":" + inside + (":ro" if outside.endswith(":ro") else "")]
+    for name, value in env.items():
+        args += ["-e", f"{name}={value}"]
+    return args + list(extra)
+
+
+def remove_postfix():
+    logs()  # kept for the search for secrets
+    sh("docker", "rm", "-f", POSTFIX, check=False)
+
+
+def logs():
+    done = sh("docker", "logs", POSTFIX, check=False)
+    return done.stdout + done.stderr
+
+
+def running():
+    done = sh("docker", "inspect", "-f", "{{.State.Running}}", POSTFIX, check=False)
+    return done.stdout.strip() == "true"
+
+
+def health():
+    return sh("docker", "inspect", "-f", "{{.State.Health.Status}}", POSTFIX, check=False).stdout.strip()
+
+
+def start_postfix(env, wait=True, image=IMAGE, command=(), **kw):
+    remove_postfix()
+    sh("docker", "create", "--name", POSTFIX, "--network", NET_INT, "--ip", ADDR[NET_INT],
+       *run_args(env, **kw), image, *command)
+    for network in (NET_SUBMIT, NET_EXT):
+        sh("docker", "network", "connect", "--ip", ADDR[network], network, POSTFIX)
+    sh("docker", "start", POSTFIX)
+    if not wait:
+        time.sleep(3)
+        return
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        if "daemon started" in logs():
+            time.sleep(0.5)
+            return
+        if not running():
+            break
+        time.sleep(0.3)
+    raise RuntimeError("postfix did not start:\n" + logs())
+
+
+def shell_image():
+    """The image with busybox added, for checks that need a shell inside."""
+    sh("docker", "build", "-q", "-t", SHELL_IMAGE, "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nFROM {IMAGE}\n"
+       "COPY --from=b /bin/busybox /bin/sh\nCOPY --from=b /bin/busybox /bin/busybox\n")
+    return SHELL_IMAGE
+
+
+def inside(script):
+    """Runs a shell script in the running container, which must use SHELL_IMAGE."""
+    return sh("docker", "exec", POSTFIX, "/bin/sh", "-c", script, check=False)
+
+
+def restart_postfix(action=("restart",)):
+    """Restarts the container and waits until master runs again."""
+    before = logs().count("daemon started")
+    sh("docker", *action, POSTFIX)
+    if not wait_for(lambda: logs().count("daemon started") > before, 40):
+        raise RuntimeError("postfix did not come back:\n" + logs()[-1500:])
+    time.sleep(1)
+
+
+def warnings_in_log():
+    return [line for line in logs().splitlines() if "WARNING:" in line]
+
+
+# ----- clients ----------------------------------------------------------------
+
+class Dialogue:
+    def __init__(self, text):
+        self.text = text
+        self.pairs = []
+        command = "(greeting)"
+        for line in text.splitlines():
+            if line.startswith("C: "):
+                command = line[3:]
+            elif line.startswith("S: "):
+                self.pairs.append((command, line[3:]))
+                command = ""
+
+    def replies(self, prefix):
+        return [reply for command, reply in self.pairs if command.startswith(prefix)]
+
+    def codes(self, prefix):
+        return [reply.split(" | ")[-1][:3] for reply in self.replies(prefix)]
+
+    def code(self, prefix):
+        found = self.codes(prefix)
+        return found[-1] if found else "none"
+
+    def queued(self):
+        return any(r.startswith("250") and "queued" in r for r in self.replies("<message>"))
+
+
+def fresh_address():
+    """postscreen remembers a client that passed, so new cases use new addresses."""
+    NEXT_EXT_IP[0] = 101 + (NEXT_EXT_IP[0] - 100) % 27  # below the dynamic range
+    return f"10.231.63.{NEXT_EXT_IP[0]}"
+
+
+def client(network, target, *options, ip=None, name="nxt-client", docker=(), show=True):
+    args = ["docker", "run", "--rm", "--name", name, "-v", f"{HERE}/client.py:/client.py:ro", *docker]
+    if network:
+        args += ["--network", network]
+        if ip:
+            args += ["--ip", ip]
+    else:
+        args += ["--network", "none"]
+    for _ in range(5):
+        done = sh(*args, PYTHON, "python3", "-I", "/client.py", target, *options, check=False)
+        if "Address already in use" not in done.stderr:  # Docker still frees the address
+            break
+        time.sleep(1)
+    text = done.stdout + done.stderr
+    if show:
+        say("\n".join("    " + line[:150] for line in text.splitlines()))
+    return Dialogue(text)
+
+
+def internet(*options, port=25, ip=None, **kw):
+    return client(NET_EXT, f"{ADDR[NET_EXT]}:{port}", *options, ip=ip or fresh_address(), **kw)
+
+
+def submit(port, user, *options, mechanism="plain", secret=None, **kw):
+    secret = secret or (LOGIN_PASSWORD if mechanism == "plain" else TOKEN)
+    tls = "wrap" if port == 465 else "start"
+    return internet(f"tls={tls}", f"auth={mechanism}:{user}:{secret}", *options, port=port, **kw)
+
+
+def submission_socket(*options, gid=SUBMISSION_GID, **kw):
+    return client(None, "/sock/smtp.sock", *options,
+                  docker=("--user", "2000:2000", "--group-add", gid, "-v", f"{HOST}/queue/public/submission:/sock"), **kw)
+
+
+def services_socket(*options, gid=CLIENTS_GID, **kw):
+    return client(None, "/sock/smtp.sock", *options,
+                  docker=("--user", "2000:2000", "--group-add", gid, "-v", f"{HOST}/queue/public/clients:/sock"), **kw)
+
+
+def service_tcp(*options, ip=TRUSTED_CLIENT, **kw):
+    return client(NET_SUBMIT, f"{ADDR[NET_SUBMIT]}:2525", *options, ip=ip, **kw)
+
+
+def mailbox_text(user):
+    done = sh("docker", "compose", "-f", str(HERE / "compose.yml"), "exec", "-T", "dovecot",
+              "doveadm", "fetch", "-u", user, "text", "mailbox", "INBOX", "all", check=False)
+    return done.stdout
+
+
+def wait_for(predicate, seconds=40):
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(1)
+    return False
+
+
+def delivered(user, subject, seconds=40):
+    return wait_for(lambda: f"Subject: {subject}" in mailbox_text(user), seconds)
+
+
+def peer_log():
+    return compose("logs", "--no-log-prefix", "peers").stdout
+
+
+def received(recipient, seconds=30):
+    return wait_for(lambda: any("RECEIVED" in line and f"<{recipient}>" in line for line in peer_log().splitlines()), seconds)
+
+
+def psql(statement):
+    compose("exec", "-T", "-e", "PGPASSWORD=test-superuser-password", "postgres", "psql", "-q", "-U", "postgres", "-d", "mail", "-v", "ON_ERROR_STOP=1", "-c", statement)
+
+
+def queue_listing():
+    args = ["docker", "run", "--rm", "--network", "none", "--volumes-from", POSTFIX, "-v", f"{OVERRIDE}:/o:ro",
+            TOOLS_IMAGE, "sh", "-c", "postqueue -c /etc/postfix -j 2>/dev/null || find /var/spool/postfix/deferred /var/spool/postfix/active /var/spool/postfix/incoming -type f -exec basename {} \\;"]
+    return sorted(sh(*args, check=False).stdout.split())
+
+
+def queue_ids():
+    done = as_root("find /work/host/queue/deferred /work/host/queue/active /work/host/queue/incoming -type f -exec basename {} \\;")
+    return sorted(done.stdout.split())
+
+
+def queued_for(recipient):
+    """Whether a queue file still holds mail for this recipient."""
+    done = as_root("cd /work/host/queue && grep -rl " + f"'{recipient}'" + " deferred active incoming || true")
+    return bool(done.stdout.split())
+
+
+def restart_stack(transport, **kw):
+    set_override(kw.pop("main", ""), kw.pop("master", ""))
+    env = base_env(transport)
+    env.update(kw.pop("env", {}))
+    for name in [n for n, v in env.items() if v is None]:
+        del env[name]
+    start_postfix(env, **kw)
+
+
+# ----- tests ------------------------------------------------------------------
+
+def t01(transport):
+    """Internet mail reaches a mailbox and both targets of an alias, filtered."""
+    restart_stack(transport)
+    subject = f"t01-{transport}"
+    d = internet(f"from={OUTSIDE}", f"to={ANN},info@other.test", f"body={subject}")
+    expect(d.queued(), "accepted and queued")
+    expect(delivered(ANN, subject) and delivered(BOB, subject), "delivered to the mailbox and both alias targets")
+    text = mailbox_text(ANN)
+    expect("X-Filtered: yes" in text, "milter header present")
+    expect(f"\n{subject}\n" in text.replace("\r", ""), "body arrived unchanged")
+    expect(f"\n{subject}-changed\n" not in text.replace("\r", ""), "control: a changed body does not match")
+
+
+def t02(transport):
+    """Login with PLAIN, OAUTHBEARER and XOAUTH2 on 587, 465 and the socket."""
+    restart_stack(transport)
+
+    def outside(listener, mechanism):
+        return f"t02-{listener}-{mechanism}-{transport}@remote.test"
+    for port in (587, 465):
+        for mechanism in ("plain", "oauthbearer", "xoauth2"):
+            d = submit(port, ANN, f"from={ANN}", f"to={BOB},{outside(port, mechanism)}", f"body=t02-{port}-{mechanism}-{transport}", mechanism=mechanism)
+            expect(d.code("AUTH") == "235" and d.queued(), f"{port} {mechanism}: 235 and queued")
+    for mechanism in ("plain", "oauthbearer", "xoauth2"):
+        secret = LOGIN_PASSWORD if mechanism == "plain" else TOKEN
+        d = submission_socket(f"auth={mechanism}:{ANN}:{secret}", f"from={ANN}", f"to={BOB},{outside('sock', mechanism)}", f"body=t02-sock-{mechanism}-{transport}")
+        expect(d.code("AUTH") == "235" and d.queued(), f"submission socket {mechanism}: 235 and queued")
+    expect(delivered(BOB, f"t02-587-plain-{transport}"), "local recipient got it")
+    for listener, mechanism in [(p, m) for p in (587, 465) for m in ("plain", "oauthbearer", "xoauth2")] + [("sock", m) for m in ("plain", "oauthbearer", "xoauth2")]:
+        expect(received(outside(listener, mechanism)), f"outside recipient of {listener} {mechanism} got it")
+    d = submit(587, ANN, secret="wrong-password")
+    expect(d.code("AUTH") in ("535", "454"), "wrong password refused")
+    d = submit(465, ANN, mechanism="xoauth2", secret="bad-token")
+    expect(d.code("AUTH") in ("535", "454") or d.code("<ack>") in ("535", "454"), "inactive token refused")
+    restart_stack(transport, env={"POSTFIX_SUBMISSION": "off"})
+    d = submission_socket(f"auth=plain:{ANN}:{LOGIN_PASSWORD}")
+    expect(d.code("AUTH") == "235", "socket login works with POSTFIX_SUBMISSION=off")
+
+
+def t03(transport):
+    """Long OAuth tokens, inside AUTH and on a line of their own."""
+    restart_stack(transport)
+    for length in (3000, 8800):
+        for ir in ("yes", "no"):
+            d = submit(587, ANN, f"pad={length}", f"ir={ir}", mechanism="xoauth2")
+            codes = d.codes("AUTH") + d.codes("<redacted>")
+            expect("235" in codes, f"{length} byte token, initial response={ir}: 235")
+    restart_stack(transport, master="587 inet n - n - - smtpd\n -o smtpd_tls_security_level=encrypt\n"
+                  " -o smtpd_sasl_auth_enable=yes\n -o { smtpd_relay_restrictions = permit_sasl_authenticated, reject }\n")
+    d = submit(587, ANN, "pad=3000", mechanism="xoauth2")
+    expect("235" not in d.codes("AUTH"), "control: default line_length_limit refuses the token")
+
+
+def t04(transport):
+    """Services without a login: trusted TCP listener and the group socket."""
+    restart_stack(transport)
+    d = service_tcp("from=noreply@example.test", f"to={BOB},{OUTSIDE}", f"body=t04-tcp-{transport}")
+    expect(d.queued(), "2525 from the listed address")
+    d = services_socket("from=noreply@example.test", f"to={BOB},{OUTSIDE}", f"body=t04-sock-{transport}")
+    expect(d.queued(), "services socket with the group")
+    expect(delivered(BOB, f"t04-tcp-{transport}") and delivered(BOB, f"t04-sock-{transport}"), "delivered")
+    d = service_tcp("from=noreply@example.test", f"to={BOB}", ip=UNTRUSTED_CLIENT)
+    expect(d.code("RCPT") == "554", "unlisted address refused, even for a hosted recipient")
+    d = services_socket(f"from=noreply@example.test", f"to={BOB}", gid="12345")
+    expect("Permission denied" in d.text or "PermissionError" in d.text, "without the group: permission denied")
+
+
+def t05(transport):
+    """Relay without login is refused on every listener."""
+    restart_stack(transport)
+    d = internet("from=x@else.test", f"to={OUTSIDE}")
+    expect(d.code("RCPT") == "554", "25: outside recipient refused")
+    for port in (587, 465):
+        for to in (OUTSIDE, BOB):
+            d = internet("tls=" + ("wrap" if port == 465 else "start"), "from=x@else.test", f"to={to}", port=port)
+            expect(d.code("RCPT") in ("554", "503", "530"), f"{port} without login: {to} refused ({d.code('RCPT')})")
+    for to in (OUTSIDE, BOB):
+        d = submission_socket("from=x@else.test", f"to={to}")
+        expect(d.code("RCPT") in ("554", "503", "530"), f"submission socket without login: {to} refused")
+    d = service_tcp("from=x@else.test", f"to={OUTSIDE}", ip=UNTRUSTED_CLIENT)
+    expect(d.code("RCPT") == "554", "2525 from an unlisted address refused")
+    restart_stack(transport, main="mynetworks = 0.0.0.0/0\nsmtpd_relay_restrictions = permit_mynetworks, reject_unauth_destination\n")
+    d = internet("from=x@else.test", f"to={OUTSIDE}")
+    expect(d.code("RCPT") == "250", "control: the override makes port 25 relay")
+    expect(any("relay control" in w for w in warnings_in_log()), "control: the warning is printed")
+
+
+def t06(transport):
+    """Unknown, disabled and hostile recipients."""
+    restart_stack(transport)
+    cases = [(ANN, "250"), ("ANN@Example.TEST", "250"), ("nobody@example.test", "550"), ("gone@example.test", "550"),
+             ("x@off.test", "554"), ("dead@other.test", "550"), ("x'OR'1'='1@example.test", "550")]
+    d = internet(f"from={OUTSIDE}", "to=" + ",".join(c[0] for c in cases))
+    codes = d.codes("RCPT")
+    for (recipient, want), got in zip(cases, codes):
+        expect(got == want, f"{recipient}: {got}, expected {want}")
+    expect(len(codes) == len(cases), "every recipient got a reply")
+
+
+def t07(transport):
+    """Who may use which sender address."""
+    restart_stack(transport)
+    for sender, want in ((ANN, "250"), (BOB, "553"), ("info@other.test", "250"), ("ungranted@other.test", "553"), ("", "554")):
+        d = submit(587, ANN, f"from={sender}", f"to={BOB}")
+        got = d.code("RCPT") if d.code("MAIL") == "250" else d.code("MAIL")
+        expect(got == want, f"logged in as ann, sender <{sender}>: {got}, expected {want}")
+    for sender, want in (("noreply@example.test", "250"), ("x@else.test", "554"), ("x@sub.example.test", "554"), ("", "554")):
+        d = service_tcp(f"from={sender}", f"to={BOB}")
+        expect(d.code("RCPT") == want, f"2525 sender <{sender}>: {d.code('RCPT')}, expected {want}")
+
+
+def t07a(transport):
+    """A forged From header is for the milter to refuse."""
+    restart_stack(transport)
+    for label, send in (("587", lambda *o: submit(587, ANN, *o)), ("465", lambda *o: submit(465, ANN, *o)),
+                        ("socket", lambda *o: submission_socket(f"auth=plain:{ANN}:{LOGIN_PASSWORD}", *o))):
+        d = send(f"from={ANN}", f"to={BOB}", f"hfrom={BOB}", "body=t07a-forged")
+        expect(d.code("<message>") == "550", f"{label}: another user's From refused")
+        d = send(f"from={ANN}", f"to={BOB}", "hfrom=info@other.test", "body=t07a-alias")
+        expect(d.queued(), f"{label}: granted alias in From accepted")
+        d = send(f"from={ANN}", f"to={BOB}", "hfrom=ungranted@other.test", "body=t07a-ungranted")
+        expect(d.code("<message>") == "550", f"{label}: ungranted alias in From refused")
+    (CERTS / "no-from-check").write_text("")
+    try:
+        d = submit(587, ANN, f"from={ANN}", f"to={BOB}", f"hfrom={BOB}", "body=t07a-control")
+        expect(d.queued(), "control: without the milter's check Postfix alone accepts the forgery")
+    finally:
+        (CERTS / "no-from-check").unlink()
+
+
+def t08(transport):
+    """Account changes apply at the next recipient."""
+    # One process per service: otherwise a second one may take the next client.
+    restart_stack(transport, main="default_process_limit = 1\n"
+                  "postscreen_pre_queue_limit = 100\npostscreen_post_queue_limit = 100\n")
+
+    before = len(logs())
+
+    def smtpd_pids():
+        return set(re.findall(r"postfix/smtpd\[(\d+)\]: connect from [^\n]*\[10\.231\.63\.", logs()[before:]))
+
+    def code(address):
+        return internet(f"from={OUTSIDE}", f"to={address}", show=False).code("RCPT")
+
+    psql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('example.test', 'new')")
+    expect(code("new@example.test") == "250", "added mailbox accepted")
+    psql("UPDATE mail.mailboxes SET active = false WHERE local_part = 'new'")
+    expect(code("new@example.test") == "550", "disabled mailbox refused")
+    psql("INSERT INTO mail.aliases SELECT 'example.test', 'sales', id FROM mail.mailboxes WHERE local_part = 'ann'")
+    expect(code("sales@example.test") == "250", "added alias accepted")
+    psql("DELETE FROM mail.aliases WHERE local_part = 'sales'")
+    expect(code("sales@example.test") == "550", "removed alias refused")
+    expect(len(smtpd_pids()) == 1, f"all of it seen by one smtpd process {smtpd_pids()}")
+    before_submit = len(logs())
+    psql("DELETE FROM mail.mailboxes WHERE local_part = 'new'")
+    psql("INSERT INTO mail.sender_grants SELECT 'example.test', 'sales', id FROM mail.mailboxes WHERE local_part = 'ann'")
+    d = submit(587, ANN, "from=sales@example.test", f"to={BOB}")
+    expect(d.code("RCPT") == "250", "added grant accepted")
+    psql("DELETE FROM mail.sender_grants WHERE local_part = 'sales'")
+    d = submit(587, ANN, "from=sales@example.test", f"to={BOB}")
+    expect(d.code("RCPT") == "553", "removed grant refused")
+    pids = set(re.findall(r"postfix/submission/smtpd\[(\d+)\]: connect from", logs()[before_submit:]))
+    expect(len(pids) == 1, f"the grant changes seen by one submission process {pids}")
+
+
+def t09(transport):
+    """A new domain that was refused before needs a SIGHUP."""
+    restart_stack(transport)
+    psql("INSERT INTO mail.domains VALUES ('fresh.test', true)")
+    psql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('fresh.test', 'new')")
+    d = internet(f"from={OUTSIDE}", "to=new@fresh.test")
+    expect(d.code("RCPT") == "250", "a domain never refused before works at once")
+    psql("DELETE FROM mail.mailboxes WHERE domain = 'fresh.test'")
+    psql("DELETE FROM mail.domains WHERE name = 'fresh.test'")
+    address = "new@added.test"
+    d = internet(f"from={OUTSIDE}", f"to={address}")
+    expect(d.code("RCPT") == "554", "unknown domain refused")
+    psql("INSERT INTO mail.domains VALUES ('added.test', true)")
+    psql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('added.test', 'new')")
+    before = sh("docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", POSTFIX).stdout
+    sh("docker", "kill", "-s", "HUP", POSTFIX)
+    time.sleep(2)
+    d = internet(f"from={OUTSIDE}", f"to={address}")
+    expect(d.code("RCPT") == "250", "accepted after SIGHUP")
+    after = sh("docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", POSTFIX).stdout
+    expect(before == after, "same container, not restarted")
+    psql("DELETE FROM mail.mailboxes WHERE domain = 'added.test'")
+    psql("DELETE FROM mail.domains WHERE name = 'added.test'")
+
+
+def t10(transport):
+    """Each peer stopped in turn: defer, never lose, deliver later."""
+    restart_stack(transport)
+
+    def try_all():
+        return {
+            "25": internet(f"from={OUTSIDE}", f"to={ANN}", f"body=t10-{transport}"),
+            "2525": service_tcp("from=noreply@example.test", f"to={BOB}", "body=t10-service"),
+            "socket": services_socket("from=noreply@example.test", f"to={BOB}", "body=t10-socket"),
+        }
+
+    compose("stop", "postgres")
+    d = try_all()
+    expect(d["25"].code("RCPT") == "451" and d["2525"].code("RCPT") == "451", "database down: 451 on 25 and 2525")
+    compose("start", "postgres")
+    # Postfix waits up to 60 s before it connects again (dict_pgsql.c). Each
+    # probe uses a new sender, because smtpd also remembers a failed address
+    # resolution per sender and recipient (smtpd_resolve.c).
+    seen = []
+
+    def accepted():
+        probe = internet(f"from=probe{len(seen)}@remote.test", f"to={ANN}", show=False)
+        seen.append(probe.replies("RCPT") or probe.text[-200:])
+        return probe.code("RCPT") == "250"
+
+    back = wait_for(accepted, 90)
+    expect(back, "recipients accepted again within 90 s of the database returning")
+    if not back:
+        say(f"    probes: {len(seen)}, last: {seen[-2:]}")
+        say("\n".join(line[:250] for line in logs().splitlines() if "pgsql" in line or "warning" in line)[-2000:])
+
+    # The pair that was refused during the outage works again after a reload.
+    sh("docker", "kill", "-s", "HUP", POSTFIX)
+    time.sleep(2)
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", show=False)
+    expect(d.code("RCPT") == "250", "a pair refused during the outage is accepted after SIGHUP")
+
+    closed = {"tcp": "inet:peers:9999", "unix": "unix:/run/mail/milter/absent.sock"}[transport]
+    for peer in ("POSTFIX_MILTER_TARGET", "POSTFIX_POLICY_TARGET"):
+        restart_stack(transport, env={peer: closed})
+        every = dict(try_all())
+        every["587"] = submit(587, ANN, f"from={ANN}", f"to={BOB}", "body=t10-587")
+        every["465"] = submit(465, ANN, f"from={ANN}", f"to={BOB}", "body=t10-465")
+        every["submission socket"] = submission_socket(f"auth=plain:{ANN}:{LOGIN_PASSWORD}", f"from={ANN}", f"to={BOB}", "body=t10-sub")
+        for label, d in every.items():
+            replies = [r for _, r in d.pairs]
+            expect(any(r.startswith(("451", "454")) for r in replies) and not d.queued(),
+                   f"{peer} alone unreachable, {label}: 4xx, nothing accepted")
+    restart_stack(transport)
+
+    compose("stop", "dovecot")
+    time.sleep(1)
+    for label, send in (("587", lambda: submit(587, ANN)), ("465", lambda: submit(465, ANN)),
+                        ("submission socket", lambda: submission_socket(f"auth=plain:{ANN}:{LOGIN_PASSWORD}"))):
+        d = send()
+        expect(d.code("AUTH") != "235" and not d.queued(), f"login server down: {label} refuses")
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", f"body=t10-lmtp-{transport}")
+    expect(d.queued(), "login and LMTP server down: port 25 accepts and queues")
+    time.sleep(3)
+    expect("status=bounced" not in logs(), "nothing bounced while the LMTP server was away")
+    compose("start", "dovecot")
+    back = delivered(ANN, f"t10-lmtp-{transport}", 90)
+    expect(back, "delivered after the LMTP server returned")
+    if not back:
+        say("\n".join(line[:250] for line in logs().splitlines() if "lmtp" in line or "qmgr" in line))
+
+    compose("stop", "dns")
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", f"body=t10-dns-{transport}")
+    expect(d.queued(), "resolver down: inbound still accepted through the filter")
+    if not d.queued():
+        say("\n".join(line[:250] for line in logs().splitlines()[-25:]))
+    away = f"t10-dnsout-{transport}@remote.test"
+    d = services_socket("from=noreply@example.test", f"to={away}", "body=t10-dnsout")
+    expect(d.queued() and not received(away, 5) and queued_for(away), "resolver down: outbound mail is deferred")
+    compose("start", "dns")
+    expect(received(away, 90), "delivered after the resolver returned")
+
+    restart_stack(transport, main="milter_default_action = accept\n", env={"POSTFIX_MILTER_TARGET": "inet:peers:9999"})
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", "body=t10-unfiltered")
+    expect(d.queued(), "control: milter_default_action=accept lets mail in unfiltered")
+    expect(any("milter_default_action" in w for w in warnings_in_log()), "control: the warning is printed")
+
+
+def t11(transport):
+    """Refusals by the milter and the policy service reach the client."""
+    restart_stack(transport)
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", "body=REJECT-ME")
+    expect(d.code("<message>") == "550", "milter refusal")
+    d = internet("from=policy-bad@remote.test", f"to={ANN}")
+    expect(d.code("RCPT") == "550", "policy refusal")
+    restart_stack(transport, env={"POSTFIX_POLICY_TARGET": None})
+    d = internet("from=policy-bad@remote.test", f"to={ANN}")
+    expect(d.code("RCPT") == "250", "no policy service configured: accepted")
+
+
+def t12(transport):
+    """Sockets come back after a restart of either side."""
+    restart_stack(transport)
+    for service in ("postgres", "dovecot", "peers"):
+        compose("restart", service)
+    time.sleep(8)
+    restart_postfix()
+    subject = f"t12-{transport}"
+    d = services_socket("from=noreply@example.test", f"to={BOB}", f"body={subject}")
+    expect(d.queued() and delivered(BOB, subject, 90), "mail passes after restarting every side")
+    d = submit(587, ANN)
+    expect(d.code("AUTH") == "235", "login works")
+    if transport == "unix":
+        set_override()
+        start_postfix(base_env(transport), mounts={"/run/mail/milter": None,
+                      "/run/mail/milter/milter.sock": f"{HOST}/run/milter/milter.sock"})
+        compose("restart", "peers")
+        time.sleep(4)
+        d = internet(f"from={OUTSIDE}", f"to={ANN}", "body=t12-filemount")
+        expect(not d.queued(), "control: mounting the socket file breaks after the peer restarts")
+
+
+def t13(transport):
+    """postscreen: listed clients, refused lookups and early talkers."""
+    restart_stack(transport)
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", ip="10.231.63.66")
+    expect(d.code("RCPT") == "550" and "dnsbl.test" in d.text, "listed address refused, list named")
+    d = internet("tls=start", f"from={OUTSIDE}", f"to={ANN}", ip="10.231.63.68")
+    expect(d.code("RCPT") == "550", "listed address refused over STARTTLS too")
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", ip="10.231.63.67")
+    expect(d.code("RCPT") == "250", "127.255.255.254 does not count as listed")
+    # Its own address: a client that passed before is not checked again.
+    d = internet("early=1", f"from={OUTSIDE}", f"to={ANN}", ip="10.231.63.69")
+    expect(d.code("RCPT") != "250", "client that talks before the greeting refused")
+    as_root("rm -f /work/host/data/*")
+    restart_stack(transport, env={"POSTFIX_DNSBL_SITES": "dnsbl.test*3"})
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", ip="10.231.63.67")
+    expect(d.code("RCPT") == "550", "control: without the filter the same answer refuses")
+    as_root("rm -f /work/host/data/*")
+
+
+def t14(transport):
+    """Outbound: by MX, and through a relay with login and a checked certificate."""
+    restart_stack(transport)
+    d = services_socket("from=noreply@example.test", "to=mx-t14@remote.test", "body=t14")
+    expect(d.queued() and received("mx-t14@remote.test"), "delivered by MX lookup")
+
+    def relay(recipient, env=None, main="", password=RELAY_PASSWORD, ca="relay-ca.crt"):
+        as_root(f"printf '%s\\n' '[peers]:2525 relayuser:{password}' '[peers]:2999 relayuser:{password}' > /work/secrets/relay && chown 10025 /work/secrets/relay && chmod 600 /work/secrets/relay")
+        settings = {"POSTFIX_RELAYHOST": "[peers]:2525", "POSTFIX_RELAY_PASSWORD_FILE": "/run/secrets/relay",
+                    "POSTFIX_RELAY_CA_FILE": f"/run/secrets/{ca}"}
+        settings.update(env or {})
+        restart_stack(transport, env=settings, main=main)
+        d = services_socket("from=noreply@example.test", f"to={recipient}", "body=t14", show=False)
+        expect(d.queued(), f"{recipient} queued")
+
+    relay("ok@remote.test")
+    expect(received("ok@remote.test"), "relayed")
+    expect(any("tls=TLSv1." in line and "auth=True" in line and "<ok@remote.test>" in line for line in peer_log().splitlines()),
+           "that connection used TLS and logged in")
+    relay("badpw@remote.test", password="wrong")
+    expect(not received("badpw@remote.test", 8) and queued_for("badpw@remote.test"), "wrong relay password: stays queued")
+    relay("badca@remote.test", ca="other-ca.crt")
+    expect(not received("badca@remote.test", 8) and queued_for("badca@remote.test"), "wrong certificate: stays queued")
+    before = peer_log().count("AUTH ")
+    relay("enc@remote.test", main="smtp_tls_security_level = encrypt\n", ca="other-ca.crt")
+    expect(not received("enc@remote.test", 8) and queued_for("enc@remote.test") and peer_log().count("AUTH ") == before,
+           "encrypt by override: password not sent to an unverified relay")
+    relay("down@remote.test", env={"POSTFIX_RELAYHOST": "[peers]:2999"})
+    expect(not received("down@remote.test", 5) and queued_for("down@remote.test"), "relay unreachable: stays queued")
+    restart_stack(transport, env={"POSTFIX_RELAYHOST": "[peers]:2525", "POSTFIX_RELAY_PASSWORD_FILE": "/run/secrets/relay",
+                                  "POSTFIX_RELAY_CA_FILE": "/run/secrets/relay-ca.crt"})
+    expect(received("down@remote.test", 60), "relay back: queued mail delivered")
+    as_root("rm -rf /work/host/queue/deferred/* /work/host/queue/defer/*")
+
+
+def t15(transport):
+    """TLS: no login without it, and nothing older than 1.2."""
+    restart_stack(transport)
+    d = internet(f"auth=plain:{ANN}:{LOGIN_PASSWORD}", port=587)
+    expect(d.code("AUTH") == "530", "587: AUTH before STARTTLS refused")
+    d = internet("tls=start", f"auth=plain:{ANN}:{LOGIN_PASSWORD}")
+    expect(d.code("AUTH") == "503", "25: AUTH not offered")
+    for port, mode, ip in ((25, "start", None), (587, "start", None), (465, "wrap", None)):
+        d = internet(f"tls={mode}", "maxtls=1.1", port=port, ip=ip)
+        expect("TLS: TLSv1.1" not in d.text, f"{port}: no TLS 1.1 session")
+        d = internet(f"tls={mode}", port=port, ip=ip)
+        expect("TLS: TLSv1." in d.text and "TLS: TLSv1.1" not in d.text, f"{port}: TLS 1.2 or later succeeds")
+    # A client postscreen has not seen yet is served by tlsproxy.
+    d = internet("tls=start", "maxtls=1.1", ip="10.231.63.70")
+    expect("TLS: TLSv1.1" not in d.text, "tlsproxy: no TLS 1.1 session")
+    restart_stack(transport, env={"POSTFIX_RELAYHOST": "[peers]:2526", "POSTFIX_RELAY_CA_FILE": "/run/secrets/relay-ca.crt"})
+    services_socket("from=noreply@example.test", "to=oldtls@remote.test", "body=t15", show=False)
+    expect(not received("oldtls@remote.test", 8), "receiver with TLS 1.1 only: not delivered")
+    expect("TLS established port=2526" not in peer_log(), "no TLS 1.1 session outbound")
+    restart_stack(transport, main="smtpd_tls_protocols = >=TLSv1\nsmtpd_tls_mandatory_protocols = >=TLSv1\ntls_medium_cipherlist = ALL:@SECLEVEL=0\n",
+                  master="587 inet n - n - - smtpd\n -o smtpd_tls_security_level=encrypt\n")
+    d = internet("tls=start", "maxtls=1.1", port=587)
+    expect("TLS: TLSv1.1" in d.text, "control: with the floor lowered TLS 1.1 is negotiated")
+    expect(any("TLS" in w for w in warnings_in_log()), "control: the warning is printed")
+    as_root("rm -rf /work/host/queue/deferred/* /work/host/queue/defer/*")
+
+
+def t16(transport):
+    """VRFY, ETRN, size, rate limits and SMTP smuggling."""
+    restart_stack(transport)
+    d = internet("cmd=VRFY ann;ETRN example.test")
+    expect(d.code("VRFY") in ("502", "503"), f"VRFY refused ({d.code('VRFY')})")
+    expect(d.code("ETRN") in ("554", "500", "502"), f"ETRN refused ({d.code('ETRN')})")
+    restart_stack(transport, env={"POSTFIX_MESSAGE_SIZE_LIMIT": "20000"})
+    d = internet(f"from={OUTSIDE}", f"to={ANN}", "body=big", "size=40000")
+    expect(d.code("<message>") == "552", "message over the limit refused")
+    for name, variable, options, code in (
+            ("messages", "POSTFIX_RATE_MSG_PER_MIN", ["from=" + OUTSIDE, "to=" + ANN, "repeat=4"], ("450",)),
+            ("recipients", "POSTFIX_RATE_RCPT_PER_MIN", ["from=" + OUTSIDE, f"to={ANN},{BOB},{ANN},{BOB}"], ("450",))):
+        restart_stack(transport, env={variable: "2"})
+        d = internet(*options)
+        codes = d.codes("MAIL") + d.codes("RCPT")
+        expect(any(c.startswith("45") or c.startswith("42") for c in codes), f"{name} rate limit: {codes}")
+    restart_stack(transport, env={"POSTFIX_RATE_CONN_PER_MIN": "2"})
+    ip = fresh_address()
+    greetings = [internet(ip=ip, show=False) for _ in range(5)]
+    expect(any("421" in g.text or "450" in g.text for g in greetings), "connection rate limit")
+    restart_stack(transport, env={"POSTFIX_RATE_AUTH_PER_MIN": "2"})
+    ip = fresh_address()
+    attempts = [submit(587, ANN, ip=ip, show=False) for _ in range(5)]
+    expect(any("421" in a.text or "450" in a.text for a in attempts), "login rate limit")
+
+    listeners = (("25", lambda *o: internet(*o)), ("2525", service_tcp), ("socket", services_socket))
+    smuggle = ("from=noreply@example.test", f"to={BOB}", "body=smuggle", "bare=1")
+
+    restart_stack(transport)
+    for label, send in listeners:
+        d = send(*smuggle)
+        time.sleep(3)
+        expect(not d.queued() and "from=<smuggled@remote.test>" not in logs(), f"{label}: bare newline refused, nothing smuggled")
+    restart_stack(transport, main="smtpd_forbid_bare_newline = no\nsmtpd_forbid_unauth_pipelining = no\n")
+    d = internet(*smuggle)
+    expect(d.queued(), "control: with the checks off the message is accepted")
+    expect(wait_for(lambda: "from=<smuggled@remote.test>" in logs(), 20), "control: and the smuggled second message too")
+    restart_stack(transport, main="smtpd_forbid_bare_newline_exclusions = $mynetworks\n")
+    for label, send in listeners[1:]:
+        d = send(*smuggle)
+        expect(d.queued(), f"control: with the default exclusions {label} accepts a bare newline")
+
+
+def t17(transport):
+    """The queue survives restart, recreation and a killed master."""
+    restart_stack(transport, env={"POSTFIX_LMTP_TARGET": "inet:peers:9999"})
+    env = base_env(transport)
+    env["POSTFIX_LMTP_TARGET"] = "inet:peers:9999"
+    for case in ("restart", "recreate", "kill master"):
+        subject = f"t17-{case.split()[0]}-{transport}"
+        services_socket("from=noreply@example.test", f"to={BOB}", f"body={subject}", show=False)
+        time.sleep(2)
+        ids = queue_ids()
+        expect(bool(ids), f"{case}: a message is queued")
+        if case == "restart":
+            sh("docker", "restart", POSTFIX)
+        elif case == "recreate":
+            start_postfix(env)
+        else:
+            sh("docker", "kill", "-s", "KILL", POSTFIX)
+            sh("docker", "start", POSTFIX)
+        time.sleep(3)
+        expect(set(ids) <= set(queue_ids()), f"{case}: same queue ids")
+        restart_stack(transport)
+        expect(delivered(BOB, subject, 60), f"{case}: delivered afterwards")
+        restart_stack(transport, env={"POSTFIX_LMTP_TARGET": "inet:peers:9999"})
+    # Control: with a queue that does not outlive the container the message is lost.
+    scratch = f"{WORK}/scratch-queue"
+    for case in ("first", "second"):
+        as_root("rm -rf /work/scratch-queue && mkdir /work/scratch-queue")
+        sh("docker", "run", "--rm", "--network", "none", "-v", f"{scratch}:/base/queue", "-v", f"{IMAGE_DIR}/prepare-host.sh:/p.sh:ro",
+           TOOLS_IMAGE, "sh", "/p.sh", "/base")
+        set_override()
+        start_postfix(env, mounts={"/var/spool/postfix": scratch})
+        if case == "first":
+            services_socket_dir = f"{scratch}/public/clients"
+            client(None, "/sock/smtp.sock", "from=noreply@example.test", f"to={BOB}", "body=t17-lost", show=False,
+                   docker=("--user", "2000:2000", "--group-add", CLIENTS_GID, "-v", f"{services_socket_dir}:/sock"))
+            time.sleep(2)
+            kept = as_root("find /work/scratch-queue/deferred /work/scratch-queue/active /work/scratch-queue/incoming -type f").stdout.split()
+            expect(bool(kept), "control: a message is queued on the throwaway queue")
+    left = as_root("find /work/scratch-queue/deferred /work/scratch-queue/active /work/scratch-queue/incoming -type f").stdout.split()
+    expect(not left, "control: after recreation without the same queue the message is gone")
+    as_root("rm -rf /work/scratch-queue")
+
+
+def t18(transport):
+    """Mail that cannot be delivered is returned after the queue lifetime."""
+    down = {"POSTFIX_LMTP_TARGET": "inet:peers:9999"}
+    restart_stack(transport, env=dict(down, POSTFIX_QUEUE_LIFETIME="8s"))
+    sender = f"t18-{transport}@remote.test"
+    d = internet(f"from={sender}", f"to={ANN}", "body=t18", show=False)
+    expect(d.queued(), "queued")
+    expect(received(sender, 90), "a notice reached the sender")
+    expect("status=expired" in logs(), "because the message expired")
+    restart_stack(transport, env=dict(down, POSTFIX_QUEUE_LIFETIME="1d"))
+    subject = f"t18-back-{transport}"
+    d = submit(587, ANN, f"from={ANN}", f"to={BOB}", f"body={subject}", show=False)
+    expect(d.queued() and not delivered(BOB, subject, 5), "queued while LMTP is down")
+    restart_stack(transport)
+    expect(delivered(BOB, subject, 90), "the queued message is delivered when LMTP is back in time")
+
+
+def exit_of(env, image=IMAGE, command=(), networks=True, public=False, **kw):
+    """Starts the container. Returns its exit code, None once master runs, or HUNG."""
+    remove_postfix()
+    sh("docker", "create", "--name", POSTFIX, "--network", NET_INT, "--ip", ADDR[NET_INT], *run_args(env, **kw), image, *command)
+    if networks:
+        for network in (NET_SUBMIT, NET_EXT):
+            sh("docker", "network", "connect", "--ip", ADDR[network], network, POSTFIX)
+    if public:
+        sh("docker", "network", "connect", "--ip", PUB_ADDR, NET_PUB, POSTFIX)
+    sh("docker", "start", POSTFIX)
+    for _ in range(30):
+        time.sleep(1)
+        if not running():
+            return int(sh("docker", "inspect", "-f", "{{.State.ExitCode}}", POSTFIX).stdout)
+        if "daemon started" in logs():
+            return None
+    return HUNG
+
+
+def refused(label, code, env=None, main="", master="", **kw):
+    set_override(main, master)
+    settings = base_env("tcp")
+    settings.update(env or {})
+    for name in [n for n, v in settings.items() if v is None]:
+        del settings[name]
+    got = exit_of(settings, **kw)
+    message = [line for line in logs().splitlines() if "postfix-init:" in line]
+    say("    " + (message[-1][:200] if message else "(no message)"))
+    expect(got == code, f"{label}: exit {got}, expected {code}")
+    expect(bool(message), f"{label}: says why")
+    d = client(NET_EXT, f"{ADDR[NET_EXT]}:25", ip=fresh_address(), show=False)
+    expect("ERROR:" in d.text and not d.pairs, f"{label}: port 25 is closed")
+
+
+def t19(_):
+    """One case per exit code; port 25 is never opened."""
+    refused("missing variable", 10, env={"POSTFIX_HOSTNAME": None})
+    refused("submission socket without login server", 10, env={"POSTFIX_SUBMISSION": "off", "POSTFIX_SASL_TARGET": None})
+    refused("password in the database URI", 11, env={"POSTFIX_DB_URI": "postgresql://postfix_ro:pw-in-uri@postgres/mail"})
+    refused("address range as client", 11, env={"POSTFIX_SERVICE_CLIENTS": "10.231.62.0/24"})
+    refused("misspelt parameter", 12, main="smtpd_tmeout = 30s\n")
+    refused("bad value only smtpd reads", 12, main="smtpd_timeout = abc\n")
+    refused("bad number for master", 12, main="default_process_limit = abc\n")
+    expect("-" * 40 not in logs() and "default_process_limit" in logs(), "bad number for master: the message is readable")
+    refused("bad master.cf field", 12, master="2599 inet n - n - x smtpd\n")
+    refused("program not in the image", 12, master="loc unix - n n - - local\n")
+    refused("Postfix itself as client", 13, env={"POSTFIX_SERVICE_CLIENTS": ADDR[NET_SUBMIT]})
+    refused("client in another subnet", 13, env={"POSTFIX_SERVICE_CLIENTS": "10.231.63.20"})
+    refused("certificate for another name", 14, env={"POSTFIX_HOSTNAME": "other.example.test"})
+    refused("secret missing", 14, env={"POSTFIX_TLS_CHAIN_FILE": "/run/secrets/tls/none.pem"})
+    refused("listener that cannot be bound", 15, master="10.99.99.99:2599 inet n - n - - smtpd\n")
+    as_root("mkdir -p /work/broken-queue && chmod 755 /work/broken-queue")
+    refused("queue directories missing", 15, mounts={"/var/spool/postfix": f"{WORK}/broken-queue"})
+    refused("public resolver", 15, dns="1.1.1.1")
+    say("  inline password in an override, right and misspelt name, start and check")
+    for name, code in (("smtp_sasl_password_maps", None), ("smtp_sasl_pasword_maps", 12)):
+        set_override(f"{name} = inline:{{ {{ relay = user:{MARKER} }} }}\n")
+        for command in ((), ("check",)):
+            got = exit_of(base_env("tcp"), command=command)
+            want = 0 if command and code is None else code
+            output = logs()
+            expect(got == want, f"{name} {command or 'start'}: exit {got}, expected {want}")
+            expect(name in output and MARKER not in output, f"{name}: named in the output, its value is not")
+
+    say("  the trial run's placeholder keeps a very long log name intact")
+    source = (IMAGE_DIR / "init" / "postfix.go").read_text()
+    number, shift = re.search(r"logTagLength\s*=\s*(\d+)(?: << (\d+))?\n", source).groups()
+    length = int(number) << int(shift or 0)
+    name = "n" * LONG_LOG_NAME
+    probe = (f'export MAIL_LOGTAG=$(head -c {length} /dev/zero | tr "\\0" -); d=$(mktemp -d); : >$d/main.cf; '
+             f'cp /etc/postfix/master.cf $d; MAIL_CONFIG=$d /usr/libexec/postfix/smtpd -n 25 -o syslog_name={name} -V')
+    done = sh("docker", "run", "--rm", "--network", "none", TOOLS_IMAGE, "sh", "-c", probe, check=False)
+    printed = done.stdout + done.stderr
+    expect(printed.startswith(name) and "no transport type specified" in printed,
+           f"placeholder of {length}: a name of {LONG_LOG_NAME} characters is printed whole, got {printed[:80]!r}")
+
+    say("  control: the same broken input given to master directly")
+    etc = WORK / "broken-etc"
+    as_root("rm -rf /work/broken-etc")
+    etc.mkdir()
+    set_override()
+    start_postfix(base_env("tcp"), image=shell_image())
+    for name in inside("/bin/busybox ls /etc/postfix").stdout.split():
+        (etc / name).write_text(inside(f"/bin/busybox cat /etc/postfix/{name}").stdout)
+
+    def direct(extra):
+        as_root(f"chown {os.getuid()} /work/broken-etc/main.cf 2>/dev/null; true")
+        (etc / "main.cf").write_text(good + extra)
+        as_root("chown -R 0:0 /work/broken-etc")
+        remove_postfix()
+        # The same networks as at start: the configuration binds addresses on them.
+        sh("docker", "create", "--name", POSTFIX, "--network", NET_INT, "--ip", ADDR[NET_INT], *run_args({}, etc=etc),
+           "--entrypoint", "/usr/libexec/postfix/master", IMAGE, "-i")
+        for network in (NET_SUBMIT, NET_EXT):
+            sh("docker", "network", "connect", "--ip", ADDR[network], network, POSTFIX)
+        sh("docker", "start", POSTFIX)
+        time.sleep(5)
+        return running(), logs().strip()
+
+    good = (etc / "main.cf").read_text()
+    up, _ = direct("")
+    expect(up, "control of the control: master alone runs with the unchanged configuration")
+    up, output = direct("default_process_limit = abc\n")
+    say("    " + (output[-200:] or "(no output)"))
+    expect(not up or "fatal" in output, "master alone exits or fails without saying which setting")
+
+
+def t19a(_):
+    """Blocklists with a resolver that is not private: no query leaves."""
+    def queries():
+        return compose("logs", "--no-log-prefix", "dns-public").stdout.count("dnsbl.test.")
+
+    def forget_clients():
+        remove_postfix()
+        as_root("rm -f /work/host/data/*")
+
+    def connect_listed():
+        client(NET_EXT, f"{ADDR[NET_EXT]}:25", f"from={OUTSIDE}", f"to={ANN}", ip=fresh_address())
+        time.sleep(3)
+
+    before = queries()
+    refused("public resolver", 15, dns=PUB_DNS, public=True)
+    refused("no dns: setting", 15, dns=None)
+    expect(queries() == before, "no blocklist query was sent")
+    set_override("")
+    env = base_env("tcp")
+    env["POSTFIX_DNSBL_SITES"] = ""
+    got = exit_of(env, dns=PUB_DNS, public=True)
+    expect(got is None, "empty list: starts with any resolver")
+    connect_listed()
+    expect(queries() == before, "empty list: a client causes no query")
+    forget_clients()
+    set_override("postscreen_dnsbl_sites =\n")
+    got = exit_of(base_env("tcp"), dns=PUB_DNS, public=True)
+    expect(got is None, "list cleared by override: starts with any resolver")
+    connect_listed()
+    expect(queries() == before, "list cleared by override: a client causes no query")
+    forget_clients()
+    set_override("postscreen_dnsbl_sites = dnsbl.test=127.0.0.2*3\n")
+    got = exit_of(env, dns=PUB_DNS, public=True)
+    expect(got is None and any("postscreen_dnsbl_sites" in w for w in warnings_in_log()),
+           "lists set by override: starts with a warning")
+    connect_listed()
+    expect(queries() > before, "control: that resolver does log the queries of a client")
+
+
+def t20(transport):
+    """Overrides that weaken a default start, warn, and really weaken it."""
+    def old_tls():
+        d = internet("tls=start", "maxtls=1.1", port=587)
+        return "TLS: TLSv1.1" in d.text
+
+    def login_in_clear():
+        return internet(f"auth=plain:{ANN}:{LOGIN_PASSWORD}", port=587).code("AUTH") == "235"
+
+    def unfiltered():
+        return internet(f"from={OUTSIDE}", f"to={ANN}", "body=REJECT-ME").queued()
+
+    def vrfy():
+        return internet(f"cmd=VRFY {ANN}").code("VRFY") == "252"
+
+    def bare_newline():
+        return internet("from=noreply@example.test", f"to={BOB}", "body=t20-bare", "bare=1").queued()
+
+    cases = [
+        ("main.cf", "smtpd_tls_mandatory_protocols = >=TLSv1\ntls_medium_cipherlist = ALL:@SECLEVEL=0\n", "",
+         "smtpd_tls_mandatory_protocols may weaken TLS", old_tls),
+        ("-o on a service", "", "587 inet n - n - - smtpd\n -o smtpd_tls_security_level=may\n -o smtpd_sasl_auth_enable=yes\n",
+         "587/inet", login_in_clear),
+        ("replaced service", "", "smtpd pass - - n - - smtpd\n -o { smtpd_milters = }\n",
+         "smtpd_milters may weaken filtering", unfiltered),
+        ("VRFY", "disable_vrfy_command = no\n", "", "VRFY", vrfy),
+        ("smuggling", "smtpd_forbid_bare_newline = no\n", "", "smuggling", bare_newline),
+    ]
+    for label, main, master, want, weakened in cases:
+        restart_stack(transport)
+        expect(not weakened(), f"{label}: the default refuses")
+        restart_stack(transport, main=main, master=master)
+        found = [w for w in warnings_in_log() if want in w]
+        say("    " + (found[0][:200] if found else "(no warning)"))
+        expect(bool(found), f"{label}: warning")
+        expect(weakened(), f"{label}: the override really weakens it")
+    restart_stack(transport, main="smtpd_tls_protocols = >=TLSv1.3\nsmtpd_timeout = 60s\n")
+    expect(not warnings_in_log(), f"a stricter or harmless override: no warning {warnings_in_log()}")
+    restart_stack(transport)
+    expect(not warnings_in_log(), "no override: no warning")
+
+
+def t21(_):
+    """The trusted listener cannot be widened by accident."""
+    refused("range", 11, env={"POSTFIX_SERVICE_CLIENTS": "10.231.62.0/24"})
+    refused("own address", 13, env={"POSTFIX_SERVICE_CLIENTS": ADDR[NET_SUBMIT]})
+    refused("another subnet", 13, env={"POSTFIX_SERVICE_CLIENTS": "10.231.61.20"})
+    set_override()
+    env = base_env("tcp")
+    env["POSTFIX_SERVICE_CLIENTS"] = f"{TRUSTED_CLIENT},{GATEWAY_SUBMIT}"
+    start_postfix(env)
+
+    def from_host():
+        script = HERE / "client.py"
+        done = sh("python3", "-I", str(script), f"{ADDR[NET_SUBMIT]}:2525", "from=noreply@example.test", f"to={OUTSIDE}", check=False)
+        say("\n".join("    " + line[:150] for line in done.stdout.splitlines()))
+        return Dialogue(done.stdout)
+
+    d = from_host()
+    if "ERROR" in d.text and not d.pairs:
+        say("  UNVERIFIED: the host cannot reach the container network")
+    else:
+        expect(d.code("RCPT") == "554", "host refused although the gateway address is listed")
+    d = service_tcp("from=noreply@example.test", f"to={OUTSIDE}")
+    expect(d.code("RCPT") == "250", "listed container accepted")
+    env["POSTFIX_SERVICE_NETWORK"] = "wrong-name"
+    start_postfix(env)
+    d = service_tcp("from=noreply@example.test", f"to={OUTSIDE}")
+    expect(d.code("RCPT") == "554", "wrong network name refuses everyone")
+    env["POSTFIX_SERVICE_NETWORK"] = NET_SUBMIT
+    set_override(master=f"{ADDR[NET_SUBMIT]}:2525 inet n - n - - smtpd\n -o {{ mynetworks = {GATEWAY_SUBMIT} }}\n"
+                        " -o { smtpd_relay_restrictions = permit_mynetworks, reject }\n")
+    start_postfix(env)
+    d = from_host()
+    if d.pairs:
+        expect(d.code("RCPT") == "250", "control: without the client rule the listed gateway relays")
+        expect(any("relay control" in w for w in warnings_in_log()), "control: the warning is printed")
+
+
+def t22(_):
+    """The healthcheck fails when port 25 cannot really serve."""
+    def becomes(state, seconds=45):
+        return wait_for(lambda: health() == state, seconds)
+
+    def reason():
+        out = sh("docker", "inspect", "-f", "{{range .State.Health.Log}}{{.Output}}{{end}}", POSTFIX).stdout.strip()
+        say("    " + out.splitlines()[-1][:200] if out else "    (no output)")
+
+    restart_stack("tcp")
+    expect(becomes("healthy"), "normal start: healthy")
+    # Over sockets: the stand-in peers have no IPv6 address.
+    restart_stack("unix", main="inet_protocols = ipv6\n", env={"POSTFIX_SERVICE_ADDR": None, "POSTFIX_SERVICE_CLIENTS": None,
+                  "POSTFIX_SERVICE_NETWORK": None}, extra=["--sysctl", "net.ipv6.conf.lo.disable_ipv6=0"], wait=False)
+    six = becomes("healthy")
+    expect(six, "IPv6 only: healthy")
+    if not six:
+        say("\n".join(line[:250] for line in logs().splitlines()[-25:]))
+        reason()
+    restart_stack("tcp", main=f"inet_interfaces = {ADDR[NET_INT]}\n")
+    expect(becomes("healthy"), "port 25 bound to one address: healthy")
+    restart_stack("tcp")
+    expect(becomes("healthy"), "healthy before the certificate expires")
+    make_certificate(CERTS / "expired.pem", "mx.example.test", days=-1)
+    as_root("cp /work/secrets/tls/chain.pem /work/chain.good && cat /work/certs/expired.pem > /work/secrets/tls/chain.pem")
+    sh("docker", "kill", "-s", "HUP", POSTFIX)
+    try:
+        expect(becomes("unhealthy"), "expired certificate after SIGHUP: unhealthy")
+        reason()
+        expect(running(), "master still runs")
+    finally:
+        as_root("cat /work/chain.good > /work/secrets/tls/chain.pem")
+    restart_stack("tcp")
+    expect(becomes("healthy"), "healthy before the damage")
+    as_root("cp /work/secrets/tls/chain.pem /work/chain.good && head -c 200 /work/chain.good > /work/secrets/tls/chain.pem")
+    sh("docker", "kill", "-s", "HUP", POSTFIX)
+    try:
+        expect(becomes("unhealthy"), "damaged key after SIGHUP: unhealthy")
+        reason()
+        expect(running(), "master still runs")
+    finally:
+        # cat keeps the owner; BusyBox cp would recreate the file as root.
+        as_root("cat /work/chain.good > /work/secrets/tls/chain.pem")
+    restart_stack("tcp", env={"POSTFIX_SASL_TARGET": "inet:peers:9999"},
+                  master="smtpd pass - - n - - smtpd\n -o smtpd_sasl_auth_enable=yes\n")
+    expect(becomes("unhealthy"), "smtpd that dies at connect: unhealthy")
+    reason()
+
+
+def t23(transport):
+    """postmaster without a domain goes to the configured mailbox."""
+    restart_stack(transport)
+    d = internet(f"from={OUTSIDE}", "to=postmaster", "body=t23")
+    expect(d.queued() and delivered(ANN, "t23"), "delivered to POSTFIX_POSTMASTER")
+    restart_stack(transport, main="virtual_alias_maps = proxy:pgsql:/etc/postfix/pgsql-aliases.cf\n")
+    d = internet(f"from={OUTSIDE}", "to=postmaster", "body=t23-lost")
+    expect(not delivered(ANN, "t23-lost", 8), "control: without the alias it is never delivered")
+    as_root("rm -rf /work/host/queue/deferred/* /work/host/queue/defer/*")
+
+
+def t24(transport):
+    """Each capability is needed; sockets and the file system are closed."""
+    for cap in CAPABILITIES:
+        set_override()
+        start_postfix(base_env(transport), caps=[c for c in CAPABILITIES if c != cap], wait=False)
+        time.sleep(4)
+        broken = not running() or "Permission denied" in logs() or "fatal" in logs() or "Operation not permitted" in logs()
+        expect(broken, f"without {cap}: fails")
+        if not broken:
+            say("\n".join(line[:250] for line in logs().splitlines()[-15:]))
+    restart_stack(transport)
+    expect(running(), "with all three: works")
+    d = submission_socket(gid=CLIENTS_GID)
+    expect("PermissionError" in d.text, "submission socket: wrong group denied")
+    d = services_socket(gid=SUBMISSION_GID)
+    expect("PermissionError" in d.text, "services socket: wrong group denied")
+    set_override()
+    start_postfix(base_env(transport), image=shell_image())
+    for path in ("/usr/libexec/postfix/added", "/etc/added", "/added"):
+        done = inside(f": > {path}")
+        expect(done.returncode != 0 and "Read-only file system" in done.stderr, f"write to {path}: read-only error")
+    expect(inside(": > /var/lib/postfix/probe").returncode == 0, "control: a named writable mount accepts a write")
+    modes = inside("/bin/busybox stat -c '%a %g' /etc/postfix/main.cf /etc/postfix/master.cf").stdout.split()
+    expect(modes == ["640", "10025"] * 2, f"the configuration is for root and Postfix only {modes}")
+
+
+def executables(image):
+    """Every file of the image with an execute bit or an ELF header."""
+    sh("docker", "rm", "-f", "nxt-export", check=False)
+    sh("docker", "create", "--name", "nxt-export", image)
+    sh("docker", "export", "-o", str(WORK / "image.tar"), "nxt-export")
+    sh("docker", "rm", "nxt-export")
+    import tarfile
+    found = []
+    with tarfile.open(WORK / "image.tar") as tar:
+        for member in tar.getmembers():
+            # Docker adds these to every container; they are not in the image.
+            if member.name in (".dockerenv", "etc/hosts", "etc/hostname", "etc/resolv.conf") or member.name.startswith(("dev/", "proc/", "sys/")):
+                continue
+            if not member.isfile():
+                continue
+            head = tar.extractfile(member).read(4)
+            if member.mode & 0o111 or head == b"\x7fELF":
+                found.append(member.name)
+    return sorted(found)
+
+
+EXECUTABLES = ["postfix-init", "usr/sbin/postconf"] + [
+    f"usr/libexec/postfix/{d}" for d in ("anvil", "bounce", "cleanup", "dnsblog", "error", "lmtp", "master", "postlogd",
+                                        "postscreen", "proxymap", "qmgr", "scache", "showq", "smtp", "smtpd", "tlsmgr",
+                                        "tlsproxy", "trivial-rewrite")]
+LIBRARY = re.compile(r"^(lib|usr/lib)/.*\.so(\.[0-9]+)*$")
+LIBRARIES = ["lib/ld-musl-x86_64.so"] + [f"usr/lib/{n}.so" for n in (
+    "libcrypto", "libgcc_s", "libicudata", "libicuuc", "liblber", "libldap", "liblmdb", "libmariadb", "libpcre2-8", "libpq",
+    "libsasl2", "libsqlite3", "libssl", "libstdc++", "libz")] + [f"usr/lib/mariadb/plugin/{n}.so" for n in (
+    "caching_sha2_password", "client_ed25519", "parsec", "sha256_password")] + [
+    f"usr/lib/postfix/{n}.so" for n in ("libpostfix-dns", "libpostfix-global", "libpostfix-master", "libpostfix-tls",
+                                        "libpostfix-util", "postfix-ldap", "postfix-lmdb", "postfix-mysql", "postfix-pcre",
+                                        "postfix-pgsql", "postfix-sqlite")] + ["usr/lib/sasl2/libplain.so"]
+
+
+def inventory(image):
+    """The executables and libraries of an image, library versions removed."""
+    found = executables(image)
+    return sorted(re.sub(r"\.so(\.[0-9]+)*$", ".so", f) if LIBRARY.match(f) else f for f in found)
+
+
+def t25(_):
+    """The image holds the reviewed executables and libraries, and no shell."""
+    reviewed = sorted(EXECUTABLES + LIBRARIES)
+    found = inventory(IMAGE)
+    say("    " + "\n    ".join(found))
+    expect(found == reviewed, f"files equal the reviewed list; extra {set(found) - set(reviewed)}, missing {set(reviewed) - set(found)}")
+    done = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", IMAGE, "-c", "true", check=False)
+    expect(done.returncode != 0 and "no such file" in done.stderr.lower(), "/bin/sh: no such file")
+    expect("bin/sh" in inventory(shell_image()), "control: with busybox added the list differs")
+    sh("docker", "build", "-q", "-t", "nxmail-postfix:extra", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nFROM {IMAGE}\nCOPY --from=b /bin/busybox /usr/lib/added.so\n")
+    expect("usr/lib/added.so" in inventory("nxmail-postfix:extra"), "control: a program named like a library shows up")
+    sh("docker", "rmi", "nxmail-postfix:extra")
+    remove_postfix()  # it may still run from the image
+    sh("docker", "rmi", SHELL_IMAGE)
+
+
+def t26(_):
+    """Vulnerability scan with a database downloaded beforehand."""
+    cache = WORK / "trivy"
+    cache.mkdir(exist_ok=True)
+    base = ["docker", "run", "--rm", "-v", f"{cache}:/root/.cache/trivy", "-v", "/var/run/docker.sock:/var/run/docker.sock"]
+    sh(*base, TRIVY, "image", "--download-db-only", "--quiet")
+    scan = sh(*base, "--network", "none", TRIVY, "image", "--skip-db-update", "--list-all-pkgs", "--format", "json", "--quiet", IMAGE)
+    import json
+    report = json.loads(scan.stdout)
+    meta = sh(*base, TRIVY, "version").stdout
+    say("    " + meta.strip().replace("\n", "\n    "))
+    packages, findings = {}, []
+    for result in report.get("Results", []):
+        packages[result.get("Type")] = len(result.get("Packages", []))
+        findings += result.get("Vulnerabilities") or []
+    say(f"    packages: {packages}")
+    for f in findings:
+        say(f"    FINDING {f['VulnerabilityID']} {f['PkgName']} {f['InstalledVersion']} -> {f.get('FixedVersion', '-')} {f['Severity']}")
+    say(f"    findings: {len(findings)}")
+    expect(packages.get("alpine", 0) > 0, "Alpine packages detected")
+    expect(packages.get("gobinary", 0) > 0, "the Go program detected")
+    sh("docker", "build", "-q", "-t", "nxmail-postfix:nodb", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nRUN mkdir /empty && : > /empty/installed\nFROM {IMAGE}\nCOPY --from=b /empty/installed /lib/apk/db/installed\n")
+    scan = sh(*base, "--network", "none", TRIVY, "image", "--skip-db-update", "--list-all-pkgs", "--format", "json", "--quiet", "nxmail-postfix:nodb")
+    report = json.loads(scan.stdout)
+    control = {r.get("Type"): len(r.get("Packages", [])) for r in report.get("Results", [])}
+    expect(control.get("alpine", 0) == 0 and control.get("gobinary", 0) > 0, f"control: without the package database {control}")
+    sh("docker", "rmi", "nxmail-postfix:nodb")
+
+
+def t28(_):
+    """PCRE, SQLite, MySQL and LDAP lookup tables give real answers."""
+    import sqlite3
+    OVERRIDE.mkdir(exist_ok=True)
+    (OVERRIDE / "access.pcre").write_text("/^pcre-bad@/ REJECT pcre table\n")
+    (OVERRIDE / "access.db").unlink(missing_ok=True)
+    database = sqlite3.connect(OVERRIDE / "access.db")
+    with database:
+        database.execute("CREATE TABLE access (address TEXT PRIMARY KEY, action TEXT)")
+        database.execute("INSERT INTO access VALUES ('sqlite-bad@remote.test', 'REJECT sqlite table')")
+    database.close()
+    (OVERRIDE / "sqlite.cf").write_text("dbpath = /override/access.db\nquery = SELECT action FROM access WHERE address = '%s'\n")
+    tables = {"pcre": "pcre:/override/access.pcre", "sqlite": "sqlite:/override/sqlite.cf",
+              "mysql": "mysql:/run/secrets/mysql.cf", "ldap": "ldap:/run/secrets/ldap.cf"}
+    restart_stack("tcp", main="smtpd_sender_restrictions = " + ", ".join(f"check_sender_access {t}" for t in tables.values()) + "\n")
+    known = sh("docker", "exec", POSTFIX, "/usr/sbin/postconf", "-c", "/etc/postfix", "-m").stdout.split()
+    for kind in tables:
+        expect(kind in known, f"{kind}: postconf -m lists the type")
+        d = internet(f"from={kind}-bad@remote.test", f"to={ANN}")
+        refusal = " ".join(d.replies("RCPT"))
+        expect(d.code("RCPT") == "554" and f"{kind} table" in refusal, f"{kind}: the entry in the table refuses the sender")
+    d = internet(f"from={OUTSIDE}", f"to={ANN}")
+    expect(d.code("RCPT") == "250", "control: a sender in no table is accepted")
+    if FAILURES:
+        say("\n".join(line[:300] for line in logs().splitlines() if "warning" in line or "error" in line)[-3000:])
+
+
+def t29(transport):
+    """The statistics socket lists the queue, for its group only, and takes no commands."""
+    def listing(gid=STATS_GID, send=""):
+        script = ("import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(20)\ns.connect('/sock/showq')\n"
+                  f"s.sendall({send.encode()!r})\n"
+                  "while True:\n    b=s.recv(65536)\n    if not b: break\n    sys.stdout.write(b.decode(errors='replace'))")
+        return sh("docker", "run", "--rm", "--name", "nxt-client", "--network", "none", "--user", "2000:2000", "--group-add", gid,
+                  "-v", f"{HOST}/queue/public/stats:/sock:ro", PYTHON, "python3", "-I", "-c", script, check=False)
+
+    restart_stack(transport, env={"POSTFIX_STATS_SOCKET": "on", "POSTFIX_LMTP_TARGET": "inet:peers:9999"})
+    d = services_socket("from=noreply@example.test", f"to={BOB}", "body=t29-queued")
+    expect(d.queued() and wait_for(lambda: queued_for(BOB), 10), "a message waits in the queue")
+    done = listing()
+    say("    " + done.stdout.replace("\0", " ")[:200])
+    expect(done.returncode == 0 and BOB in done.stdout, "group 10032 reads the queue listing")
+    before = queue_ids()
+    # A whole transaction: a server that obeyed it would answer and queue a message.
+    again = listing(send=f"EHLO x\r\nMAIL FROM:<x@remote.test>\r\nRCPT TO:<{BOB}>\r\nDATA\r\nx\r\n.\r\n")
+    # The listing has no line breaks, and sh() reads CRLF as "\n".
+    expect(BOB in again.stdout and "\n" not in again.stdout and queue_ids() == before,
+           "what a client sends changes nothing")
+    done = listing(gid="12345")
+    expect(done.returncode != 0 and "PermissionError" in done.stderr, "without the group: permission denied")
+    seen = sh("docker", "run", "--rm", "--network", "none", "-v", f"{HOST}/queue/public/stats:/sock:ro", BUSYBOX_FROM, "ls", "/sock").stdout.split()
+    expect(seen == ["showq"], f"the mounted directory holds nothing else {seen}")
+    restart_stack(transport)
+    off = listing()
+    expect("FileNotFoundError" in off.stderr or "ConnectionRefusedError" in off.stderr,
+           "control: without the setting nothing listens there")
+    as_root("rm -rf /work/host/queue/deferred/* /work/host/queue/defer/*")
+
+
+BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10, t11, t12]
+ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29]
+
+
+def setup():
+    say("== setup")
+    sh("docker", "build", "-q", "-t", IMAGE, str(IMAGE_DIR))
+    sh("docker", "build", "-q", "--target", "builder", "-t", TOOLS_IMAGE, str(IMAGE_DIR))
+    teardown()
+    for d in (HOST, OVERRIDE, SECRETS / "tls", CERTS):
+        d.mkdir(parents=True, exist_ok=True)
+    sh("docker", "run", "--rm", "--network", "none", "-v", f"{HOST}:/base", "-v", f"{IMAGE_DIR}/prepare-host.sh:/p.sh:ro",
+       TOOLS_IMAGE, "sh", "/p.sh", "/base")
+    make_certificate(SECRETS / "tls" / "chain.pem", "mx.example.test")
+    relay_ca = make_certificate(CERTS / "relay.pem", "peers")
+    other_ca = make_certificate(CERTS / "other.pem", "peers")
+    shutil.copy(relay_ca, SECRETS / "relay-ca.crt")
+    shutil.copy(other_ca, SECRETS / "other-ca.crt")
+    (SECRETS / "pgpass").write_text(f"*:*:mail:postfix_ro:{DB_PASSWORD}\n")
+    os.chmod(CERTS / "relay.pem", 0o644)
+    shutil.copy(make_certificate(CERTS / "mysql.pem", "mysql"), SECRETS / "mysql-ca.crt")
+    os.chmod(CERTS / "mysql.pem", 0o644)
+    (SECRETS / "mysql.cf").write_text("tls_CAfile = /run/secrets/mysql-ca.crt\n"
+                                      f"hosts = mysql\nuser = postfix\npassword = {MYSQL_PASSWORD}\ndbname = mail\n"
+                                      "query = SELECT action FROM access WHERE address = '%s'\n")
+    (SECRETS / "ldap.cf").write_text("server_host = ldap://ldap:389\nversion = 3\nsearch_base = dc=example,dc=test\nbind = yes\n"
+                                     f"bind_dn = cn=admin,dc=example,dc=test\nbind_pw = {LDAP_PASSWORD}\n"
+                                     "query_filter = (mail=%s)\nresult_attribute = description\n")
+    as_root("chmod 600 /work/secrets/mysql.cf /work/secrets/ldap.cf")
+    as_root("chown -R 10025 /work/secrets && chmod 600 /work/secrets/pgpass /work/secrets/tls/chain.pem && chmod 755 /work/secrets /work/secrets/tls && chmod 644 /work/secrets/*.crt")
+    set_override()
+    compose("up", "-d", "--wait")
+    time.sleep(10)
+
+
+def teardown():
+    remove_postfix()
+    sh("docker", "rm", "-f", "nxt-client", "nxt-export", check=False)
+    compose("down", "-v", "--remove-orphans", check=False)
+    if WORK.exists():
+        sh("docker", "run", "--rm", "--network", "none", "-v", f"{HERE}:/t", BUSYBOX_FROM, "rm", "-rf", "/t/work", check=False)
+
+
+def check_secrets_not_printed():
+    say("== no secrets in output or logs")
+    text = "\n".join(TRANSCRIPT) + compose("logs", "--no-log-prefix", check=False).stdout
+    for secret in (LOGIN_PASSWORD, DB_PASSWORD, RELAY_PASSWORD, MYSQL_PASSWORD, LDAP_PASSWORD, TOKEN, MARKER):
+        lines = [line for line in text.splitlines() if secret in line]
+        expect(not lines, f"secret not printed ({len(lines)} lines)")
+
+
+def main():
+    wanted = sys.argv[1:]
+    os.environ["NXT_WORK"] = str(WORK)
+    setup()
+    try:
+        plan = [(t, transport) for transport in ("tcp", "unix") for t in BOTH_TRANSPORTS] + [(t, "tcp") for t in ONCE]
+        for test, transport in plan:
+            if wanted and test.__name__ not in wanted:
+                continue
+            say(f"\n== {test.__name__} [{transport}] {test.__doc__.strip().splitlines()[0]}")
+            try:
+                test(transport)
+            except Exception as error:  # a broken test must not hide the others
+                expect(False, f"{test.__name__} [{transport}] raised {type(error).__name__}: {str(error)[-1500:]}")
+        check_secrets_not_printed()
+    finally:
+        if not os.environ.get("KEEP"):
+            teardown()
+    say(f"\n{len(FAILURES)} failed check(s)")
+    for failure in FAILURES:
+        say(f"  - {failure[:300]}")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

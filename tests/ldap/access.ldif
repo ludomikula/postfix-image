@@ -1,0 +1,12 @@
+dn: dc=example,dc=test
+objectClass: dcObject
+objectClass: organization
+dc: example
+o: test
+
+dn: cn=bad,dc=example,dc=test
+objectClass: inetOrgPerson
+cn: bad
+sn: bad
+mail: ldap-bad@remote.test
+description: REJECT ldap table
