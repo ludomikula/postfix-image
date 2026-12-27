@@ -55,7 +55,7 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
-      - run: python3 ci/test_release.py && python3 ci/test_scripts.py
+      - run: python3 ci/test_release.py && python3 ci/test_scripts.py && python3 tests/test_findings.py
       - name: The login may push
         run: python3 ci/release.py check-push --image "$IMAGE"
         env:
