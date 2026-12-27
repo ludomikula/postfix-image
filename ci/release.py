@@ -36,6 +36,10 @@ PACKAGE_DB = "/lib/apk/db/installed"
 # number from the second one of a day on.
 BUILD_TAG = re.compile(r"(\d+(?:\.\d+)+-r\d+)-(\d{4})(\d{2})(\d{2})(?:-(\d+))?")
 HUB_PAGE = "https://hub.docker.com/r/{}/tags"
+# The build recipe of a package at the commit it was built from. A package from "community", none today, gets a dead link.
+APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/tree/{}/main/{}"
+APORTS_COMMIT = re.compile(r"[0-9a-f]{40}")
+DISTFILES = "https://distfiles.alpinelinux.org/distfiles/v{}/"  # Alpine's copies of the upstream archives
 # The build sets these: the URL of the repository and the commit it was built from.
 SOURCE_LABELS = ("org.opencontainers.image.source", "org.opencontainers.image.revision")
 XATTR = "SCHILY.xattr."  # how a tar archive names an extended attribute, such as a file capability
@@ -279,13 +283,27 @@ def names_image(body, image, digest):
     return f"docker pull {image}@{digest}" in body.splitlines()
 
 
+def recipe(package):
+    """A link to the build recipe of a package record, or nothing if the record does not name it."""
+    origin, commit = package.get("o", ""), package.get("c", "")
+    return f"[{origin}]({APORTS.format(commit, origin)})" if origin and APORTS_COMMIT.fullmatch(commit) else ""
+
+
+def sources(packages):
+    """Where the source code of the packages is, for the release notes."""
+    release = next((STABLE_ALPINE.match(p["V"]) for p in packages if p["P"] == "alpine-release"), None)
+    archives = f" Alpine keeps copies of those archives at {DISTFILES.format(release[0].rpartition('.')[0])}." if release else ""
+    return ("The files of these packages come from Alpine. The last column leads to the recipe a package was built from, at the "
+            f"commit of that build: `APKBUILD` names the upstream source archives and holds their checksums, and the patches are beside it.{archives}\n\n")
+
+
 def release_notes(image, version, tag, digest, source, packages):
-    rows = "".join(f"| `{p['P']}` | {p['V']} | {p.get('L', '')} |\n" for p in sorted(packages, key=lambda p: p["P"]))
+    rows = "".join(f"| `{p['P']}` | {p['V']} | {p.get('L', '')} | {recipe(p)} |\n" for p in sorted(packages, key=lambda p: p["P"]))
     return (f"Postfix {version}, linux/amd64.\n\n"
             f"```sh\ndocker pull {image}@{digest}\n```\n\n"
             f"`{tag}` and the digest name this image; the other tags on [Docker Hub]({HUB_PAGE.format(image)}) move with later builds.\n\n"
             + (f"Built from {source}.\n\n" if source else "") +
-            f"## Packages in the image\n\n| Package | Version | License |\n|---|---|---|\n{rows}")
+            f"## Packages in the image\n\n{sources(packages)}| Package | Version | License | Source |\n|---|---|---|---|\n{rows}")
 
 
 def github_release(repository, image, version, digest, commit, tag, execute=run):

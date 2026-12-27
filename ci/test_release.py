@@ -200,12 +200,16 @@ COMMIT = "c" * 40
 REPO_URL, REVISION = "https://github.com/build/repository", "d" * 40
 SOURCE = f"{REPO_URL}/commit/{REVISION}"
 PULL = f"docker pull {REPOSITORY}@{NEW}"
+APORTS = "https://gitlab.alpinelinux.org/alpine/aports/-/tree"
+RECIPE = "50ad5d792191f346db948d0ca6614c561e3d3b4b"
+RECORDS = ("P:postfix\nV:3.11.8-r0\nL:IPL-1.0 EPL-2.0\n\nP:musl\nV:1.2.6-r7\nL:MIT\n\n"
+           f"P:libcrypto3\nV:3.5.10-r0\nL:Apache-2.0\no:openssl\nc:{RECIPE}\n\n")
 
 
 class GitHubRelease(unittest.TestCase):
-    def create(self, releases=(), refs=(), version=V, digest=NEW, tag=TAG, listing=None, labels=f"{REPO_URL} {REVISION}"):
+    def create(self, releases=(), refs=(), version=V, digest=NEW, tag=TAG, listing=None, labels=f"{REPO_URL} {REVISION}", records=RECORDS):
         """Runs github_release against stand-ins for gh and docker. Returns whether it created one, and the create call."""
-        text = b"P:postfix\nV:3.11.8-r0\nL:IPL-1.0 EPL-2.0\n\nP:musl\nV:1.2.6-r7\nL:MIT\n\n"
+        text = records.encode()
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as tar:
             info = tarfile.TarInfo("installed")
@@ -236,7 +240,7 @@ class GitHubRelease(unittest.TestCase):
         self.assertEqual(options["--title"], f"Postfix {V} (2026-12-27)")
         self.assertEqual(created[0][-1], "--latest=true")
         notes = options["--notes"]
-        for part in (PULL, f"`{TAG}` and the digest name this image", f"Built from {SOURCE}.", "hub.docker.com/r/example/postfix/tags", "| `musl` | 1.2.6-r7 | MIT |"):
+        for part in (PULL, f"`{TAG}` and the digest name this image", f"Built from {SOURCE}.", "hub.docker.com/r/example/postfix/tags", "\n| `musl` | 1.2.6-r7 | MIT |  |\n"):
             self.assertIn(part, notes)
         self.assertLess(notes.index("| `musl`"), notes.index("| `postfix`"))
         self.assertIn(("docker", "pull", "-q", f"{REPOSITORY}@{NEW}"), self.calls)
@@ -246,6 +250,15 @@ class GitHubRelease(unittest.TestCase):
         self.assertNotIn(COMMIT, notes)
         for labels in (" ", f"{REPO_URL} ", f" {REVISION}"):
             self.assertNotIn("Built from", self.create(labels=labels)[1]["--notes"])
+
+    def test_the_recipes_are_linked(self):
+        notes = self.create()[1]["--notes"]
+        self.assertIn(f"\n| `libcrypto3` | 3.5.10-r0 | Apache-2.0 | [openssl]({APORTS}/{RECIPE}/main/openssl) |\n", notes)
+        self.assertNotIn("distfiles.alpinelinux.org", notes)
+        broken = self.create(records=RECORDS.replace(RECIPE, "../x") + "P:alpine-release\nV:3.25.1-r0\nL:MIT\n\n")[1]["--notes"]
+        self.assertIn("\n| `libcrypto3` | 3.5.10-r0 | Apache-2.0 |  |\n", broken)
+        self.assertNotIn("../x", broken)
+        self.assertIn("https://distfiles.alpinelinux.org/distfiles/v3.25/.", broken)
 
     def test_a_build_tag_gets_one_release(self):
         self.assertFalse(self.create(releases=[(TAG, f"x\n{PULL}\n")])[0])
