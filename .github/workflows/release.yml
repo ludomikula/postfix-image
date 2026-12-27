@@ -21,6 +21,8 @@ jobs:
     uses: ./.github/workflows/release-image.yml
     permissions:
       contents: write # for the GitHub release of a pushed image
+      id-token: write # these two for the signatures of a pushed image
+      attestations: write
     with:
       force: ${{ inputs.force || false }}
       refresh: ${{ github.event.schedule == '47 5 * * 0' }}

@@ -96,8 +96,9 @@ The release has the same name as the build tag.
 
 - A commit that changes the image is published by the next run that builds: the
   weekly one, a forced one, or the daily one if Alpine has a newer Postfix that day.
-- Docker Hub sets one tag at a time. If a push stops half-way, the next daily run
-  sets the other tags, as long as Alpine still offers that version.
+- Docker Hub sets one tag at a time. If a push stops after the version tag
+  has moved, the next daily run sets the tags still behind, as long as Alpine
+  still offers that version and the published image is signed by this workflow.
 - If only the `release` job fails, re-run it. A release missed for any other
   reason after the tags were set is not created by later runs.
 - Nothing but this workflow may write to the repository on Docker Hub. It needs the

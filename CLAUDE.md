@@ -49,7 +49,7 @@ Integration suite:
 
 ### Releases (`.github/workflows/`, `ci/`)
 
-`release.yml` (daily, weekly refresh, manual) calls `release-image.yml`: check, build, test, then publish or repair. A refresh publishes only if `ci/release.py compare` finds the built image different from the published one; otherwise only the scan (t26) runs. `ci/served.sh` lets a re-run `publish` finish without pushing. After a good scheduled daily run (first attempt only, and only with the secret `HEARTBEAT_URL`), `release.yml` pings the monitor with `ci/heartbeat.sh`. The permanent build tag (also the name of the GitHub release) is chosen in `build`, and `publish` never writes it twice. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both unit test files before anything else. A commit that changes the image is published by the next weekly run; `force` publishes at once.
+`release.yml` (daily, weekly refresh, manual) calls `release-image.yml`: check, build, test, then publish or repair. A refresh publishes only if `ci/release.py compare` finds the built image different from the published one; otherwise only the scan (t26) runs. `ci/served.sh` lets a re-run `publish` finish without pushing. `publish` pushes the build tag, signs origin and list of contents (`ci/sbom.sh`) for the digest the push named, and only then sets the other tags with `ci/repair.sh`; `repair` first checks both signatures with `ci/signed.sh`. After a good scheduled daily run (first attempt only, and only with the secret `HEARTBEAT_URL`), `release.yml` pings the monitor with `ci/heartbeat.sh`. The permanent build tag (also the name of the GitHub release) is chosen in `build`, and `publish` never writes it twice. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both unit test files before anything else. A commit that changes the image is published by the next weekly run; `force` publishes at once.
 
 ### `postfix-init` (`init/`)
 
@@ -74,7 +74,7 @@ Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must n
 - New socket or host directory: also `prepare-host.sh`, `layout` and its check in `checks.go`, group ids in the `Dockerfile` and `assemble.sh`.
 - A new executable or library in the image: also `EXECUTABLES` or `LIBRARIES` in `tests/run.py`, which test t25 compares with the image.
 - A parameter that guards something: add it to the lists in `warnings.go`, which also decide what `postconf -x` is asked for.
-- The Alpine base and its packages follow the latest stable release and are not pinned. The other image digests stay pinned and are repeated in `Dockerfile`, `tests/run.py`, `tests/compose.yml` and this file.
+- The Alpine base and its packages follow the latest stable release and are not pinned. The other image digests stay pinned and are repeated in `Dockerfile`, `tests/run.py`, `tests/compose.yml`, `ci/sbom.sh` and this file.
 
 ### Tests (`tests/`)
 
