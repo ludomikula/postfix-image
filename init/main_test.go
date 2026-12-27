@@ -23,6 +23,9 @@ func TestStartAndCheckAccept(t *testing.T) {
 	if code != ExitOK || len(next) != 2 || next[1] != "-i" || !strings.HasSuffix(next[0], "/master") {
 		t.Fatalf("code %d next %v", code, next)
 	}
+	if !strings.HasSuffix(out.String(), messagePrefix+startingMessage+"\n") {
+		t.Fatalf("a start must say so as its last message: %q", out.String())
+	}
 	note, _ := os.ReadFile(sys.layout.configDir + "/health")
 	if string(note) != "127.0.0.1:25\n"+testHost+"\n" {
 		t.Fatalf("health note %q", note)
@@ -37,6 +40,9 @@ func TestStartAndCheckAccept(t *testing.T) {
 	t.Log(out.String())
 	if code != ExitOK || next != nil || !strings.Contains(out.String(), "configuration accepted") || !strings.Contains(out.String(), "# ----- main.cf") {
 		t.Fatalf("code %d next %v", code, next)
+	}
+	if strings.Contains(out.String(), startingMessage) {
+		t.Fatal("check starts nothing and must not say that it does")
 	}
 	if !strings.Contains(strings.Join(f.calls, "\n"), "/check/preflight -t") {
 		t.Fatal("check must use a copy with an empty queue")

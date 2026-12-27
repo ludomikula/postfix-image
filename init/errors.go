@@ -15,6 +15,7 @@ const (
 	ExitRuntimeLayout     = 15
 	messagePrefix         = "postfix-init: "
 	warningPrefix         = "WARNING: "
+	startingMessage       = "starting Postfix"
 	overrideValueRedacted = "(value not shown)"
 )
 

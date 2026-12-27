@@ -412,7 +412,8 @@ refused in every value.
 `/postfix-init` runs at every start. `check` does the same without starting
 anything, prints the configuration and the result, and does not disturb a running
 Postfix. Run it before every change, because a wrong configuration keeps Postfix
-down. A start takes about 5 to 9 seconds.
+down. A start takes about 5 to 9 seconds. When every check has passed it writes
+`postfix-init: starting Postfix`, and Postfix's own lines follow.
 
 ```sh
 docker compose run --rm --no-deps -T postfix check
