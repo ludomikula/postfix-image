@@ -348,6 +348,8 @@ func start(sys system) ([]string, error) {
 	} else {
 		sys.say("%sno port 25 listener: the container will be reported unhealthy", warningPrefix)
 	}
+	// Every check has passed: what follows in the log is Postfix itself.
+	sys.say(startingMessage)
 	return []string{filepath.Join(sys.layout.daemonDir, "master"), "-i"}, nil
 }
 
