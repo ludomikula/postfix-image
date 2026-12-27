@@ -1,0 +1,2 @@
+{{template "mysql" .}}
+query = SELECT 'OK' FROM domains WHERE name = '%s' AND CAST(name AS BINARY) = CAST('%s' AS BINARY) AND active

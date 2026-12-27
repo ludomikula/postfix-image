@@ -2,7 +2,7 @@
 # Pushes a local image under each tag, in the given order, and checks after each
 # push that the registry serves that very image. Stops at the first failure, so
 # the last tag (latest) moves only after all the others.
-#   ci/push.sh nxmail-postfix:test ludomikula/postfix 3.11.8-r0 3.11.8 latest
+#   ci/push.sh postfix-image:test ludomikula/postfix 3.11.8-r0 3.11.8 latest
 set -eu
 SOURCE=$1
 REPOSITORY=$2

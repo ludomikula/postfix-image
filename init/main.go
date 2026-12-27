@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -32,6 +33,7 @@ type system struct {
 	listen   listenFunc
 	prefixes func() ([]netip.Prefix, error)
 	now      func() time.Time
+	onTmpfs  func(string) bool
 	out      io.Writer
 }
 
@@ -61,6 +63,14 @@ func prepare(sys system, target string, starting bool) (s *Settings, eff effecti
 	redact := newRedactor(o)
 	defer func() { err = redactError(err, redact) }()
 
+	// Before anything is rendered: with MySQL the files carry the password.
+	if err := checkPasswordTarget(s.DB, target, sys.onTmpfs); err != nil {
+		return s, none, nil, o, err
+	}
+	if err := s.DB.readPassword(l); err != nil {
+		return s, none, nil, o, err
+	}
+
 	plain, err := renderAll(s, l, target, overrides{})
 	if err != nil {
 		return s, none, nil, o, err
@@ -89,6 +99,15 @@ func prepare(sys system, target string, starting bool) (s *Settings, eff effecti
 	}
 	if err := checkCertificates(eff, l, sys.now()); err != nil {
 		return s, eff, files, o, err
+	}
+	if s.DB.Type == typeSQLite {
+		note, err := checkSQLite(s.DB.Path, l.postfixUID, l.postfixGID)
+		if err != nil {
+			return s, eff, files, o, err
+		}
+		if note != "" {
+			sys.say("%s%s", warningPrefix, note)
+		}
 	}
 
 	if starting {
@@ -174,16 +193,18 @@ func warn(sys system, r redactor, target string, plain map[string]string, eff ef
 }
 
 func checkSecrets(s *Settings, l layout) error {
-	if err := checkSecret(filepath.Join(l.secretsDir, filepath.Base(databasePassfile)), l.postfixUID, l.postfixGID); err != nil {
-		return err
+	if file := s.DB.secretFile(l); file != "" {
+		if err := checkSecret(file, l.postfixUID, l.postfixGID); err != nil {
+			return err
+		}
 	}
 	if s.RelayPassword != "" {
 		if err := checkSecret(s.RelayPassword, l.postfixUID, l.postfixGID); err != nil {
 			return err
 		}
 	}
-	for _, f := range []string{s.AccessFile, s.RelayCA} {
-		if f == "" || (f == defaultCAFile && s.Relayhost == "") {
+	for _, f := range []string{s.AccessFile, s.relayCA(), s.DB.CAFile} {
+		if f == "" {
 			continue
 		}
 		if info, err := os.Stat(f); err != nil || !info.Mode().IsRegular() || !readableBy(info, l.postfixUID, l.postfixGID) {
@@ -271,7 +292,11 @@ func checkResolver(s *Settings, e effective, l layout) error {
 	return privateResolvers(string(b))
 }
 
-// describe prints the rendered files. Overridden entries are named, not shown.
+// The database password in a lookup file, which describe must not print.
+var passwordSetting = regexp.MustCompile(`(?m)^password = .*$`)
+
+// describe prints the rendered files. Overridden entries and the database password
+// are not shown.
 func describe(out io.Writer, files map[string]string, o overrides) {
 	hidden := map[string]bool{}
 	for _, e := range append(slices.Clone(o.main), o.master...) {
@@ -292,7 +317,7 @@ func describe(out io.Writer, files map[string]string, o overrides) {
 		case fileMaster:
 			entries, err = parseMaster(files[n])
 		default:
-			fmt.Fprint(out, files[n])
+			fmt.Fprint(out, passwordSetting.ReplaceAllString(files[n], "password = "+overrideValueRedacted))
 			continue
 		}
 		if err != nil {
@@ -373,7 +398,7 @@ func main() {
 	syscall.Umask(0o022)
 	sys := system{
 		layout: defaultLayout(), lookup: os.LookupEnv, run: execRunner, listen: net.Listen,
-		prefixes: localPrefixes, now: time.Now, out: os.Stdout,
+		prefixes: localPrefixes, now: time.Now, onTmpfs: onTmpfs, out: os.Stdout,
 	}
 	code, next := run(sys, os.Args[1:])
 	if code == ExitOK && next != nil {

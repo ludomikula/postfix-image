@@ -11,7 +11,7 @@ This phase answers one question before anything depends on it: does the suite pa
 #!/bin/sh
 # Ends with an error unless the local image $1 has the id $2. An empty id or a
 # missing image is an error too.
-#   ci/same-image.sh nxmail-postfix:test sha256:...
+#   ci/same-image.sh postfix-image:test sha256:...
 set -eu
 found=$(docker image inspect -f '{{.Id}}' "$1")
 if [ -z "$2" ] || [ "$found" != "$2" ]; then echo "$1 is $found, expected '$2'" >&2; exit 1; fi
@@ -48,8 +48,8 @@ concurrency:
 
 env:
   IMAGE: ${{ inputs.image }}
-  TEST_IMAGE: nxmail-postfix:test
-  TOOLS_IMAGE: nxmail-postfix:tools
+  TEST_IMAGE: postfix-image:test
+  TOOLS_IMAGE: postfix-image:tools
   ARCHIVE: images.tar
 
 jobs:
@@ -166,7 +166,7 @@ jobs:
 - **`ubuntu-24.04`, not `ubuntu-latest`.** `ubuntu-latest` is Ubuntu 26.04 since November 2026, with Docker 29.4.2 and its containerd image store.
   That version can produce incomplete images, for which `docker save` and `docker push` fail ([runner-images#15330](https://github.com/actions/runner-images/issues/15330), open). This workflow
   uses both commands. In that store the image id is also another digest, which breaks the push check of phase 5. Ubuntu 24.04 has Docker 28.0.4.
-- **No `docker/setup-buildx-action`.** Its builder runs in a container and cannot see local images, but the suite builds `FROM nxmail-postfix:test` (`tests/run.py:216`).
+- **No `docker/setup-buildx-action`.** Its builder runs in a container and cannot see local images, but the suite builds `FROM postfix-image:test` (`tests/run.py:216`).
 - **`docker build` runs the Go unit tests.** They are a step of the `init-build` stage (`Dockerfile:10-14`). A runner starts without a build cache, so they really run.
 - **Two builds, one Alpine.** The tools image is the `builder` stage of the first build and comes from its cache.
 - **`job.workflow_repository` and `job.workflow_sha`.** In a reusable workflow `actions/checkout` takes the *caller's* repository by default. With these two values

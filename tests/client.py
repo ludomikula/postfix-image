@@ -5,6 +5,7 @@ tls=start|wrap  maxtls=1.1  auth=plain|xoauth2|oauthbearer:user:secret
 pad=N (make the token N bytes)  ir=no (token on its own line)
 from=  to=a,b  hfrom=  body=  size=N  bare=1 (smuggling)  cmd=VRFY x;ETRN y
 early=1 (talk before the greeting)  repeat=N (mail transactions)
+timeout=N (seconds to wait for a reply)
 """
 
 import base64
@@ -17,14 +18,14 @@ TIMEOUT = 40
 
 
 class Session:
-    def __init__(self, target):
+    def __init__(self, target, timeout):
         if target.startswith("/"):
             self.sock = socket.socket(socket.AF_UNIX)
-            self.sock.settimeout(TIMEOUT)
+            self.sock.settimeout(timeout)
             self.sock.connect(target)
         else:
             host, port = target.rsplit(":", 1)
-            self.sock = socket.create_connection((host, int(port)), TIMEOUT)
+            self.sock = socket.create_connection((host, int(port)), timeout)
         self.file = self.sock.makefile("rb")
 
     def wrap(self, maxtls):
@@ -109,7 +110,7 @@ def transaction(session, options):
 def main():
     target = sys.argv[1]
     options = dict(argument.split("=", 1) for argument in sys.argv[2:])
-    session = Session(target)
+    session = Session(target, int(options.get("timeout", TIMEOUT)))
     if options.get("tls") == "wrap":
         session.wrap(options.get("maxtls"))
     if "early" in options:

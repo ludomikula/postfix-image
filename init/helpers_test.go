@@ -224,6 +224,7 @@ func testSystem(t *testing.T, env map[string]string) (system, *fakePostfix, *byt
 	out := &bytes.Buffer{}
 	return system{
 		layout: l, lookup: lookupIn(env), run: f.run, out: out, now: time.Now,
+		onTmpfs:  func(string) bool { return true },
 		listen:   func(string, string) (net.Listener, error) { return nopListener{}, nil },
 		prefixes: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.5.0.2/24")}, nil },
 	}, f, out

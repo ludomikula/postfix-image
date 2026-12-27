@@ -2,7 +2,8 @@
 # Creates the host directories of the Postfix container with the owners and modes
 # it checks at start. Run once as root:  ./prepare-host.sh /srv/mail
 # The owners of the socket directories are the UIDs of the peers that create the
-# sockets; override them with PG_UID, LMTP_UID, SASL_UID, MILTER_UID, POLICY_UID.
+# sockets; override them with PG_UID, MYSQL_UID, SQLITE_UID (the
+# writer of the database), LMTP_UID, SASL_UID, MILTER_UID, POLICY_UID.
 set -eu
 
 POSTFIX_UID=10025
@@ -42,6 +43,8 @@ dir "$POSTFIX_UID" "$POSTFIX_GID" 0700 "$DATA"
 
 dir 0 0 0755 "$RUN"
 dir "${PG_UID:-999}" "$POSTFIX_GID" 2750 "$RUN/pg"
+dir "${MYSQL_UID:-999}" "$POSTFIX_GID" 2750 "$RUN/mysql"
+dir "${SQLITE_UID:-1000}" "$POSTFIX_GID" 2750 "$RUN/sqlite"
 dir "${LMTP_UID:-1000}" "$POSTFIX_GID" 2750 "$RUN/lmtp"
 dir "${SASL_UID:-1000}" "$POSTFIX_GID" 2750 "$RUN/sasl"
 dir "${MILTER_UID:-1500}" "$POSTFIX_GID" 2750 "$RUN/milter"

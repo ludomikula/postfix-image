@@ -169,7 +169,7 @@ func TestMasterColumnsMayContinue(t *testing.T) {
 func TestStatsSocketIsOffByDefault(t *testing.T) {
 	l := testLayout(t)
 	for _, on := range []bool{false, true} {
-		s := &Settings{StatsSocket: on}
+		s := &Settings{StatsSocket: on, DB: Database{Type: typePostgreSQL}}
 		files, err := renderAll(s, l, l.configDir, overrides{})
 		if err != nil {
 			t.Fatal(err)

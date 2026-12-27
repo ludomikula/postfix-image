@@ -1,0 +1,2 @@
+{{template "mysql" .}}
+query = SELECT 1 FROM mailboxes m JOIN domains d ON d.name = m.domain WHERE m.domain = '%d' AND CAST(m.domain AS BINARY) = CAST('%d' AS BINARY) AND m.local_part = '%u' AND CAST(m.local_part AS BINARY) = CAST('%u' AS BINARY) AND m.active AND d.active AND CAST(d.name AS BINARY) = CAST(m.domain AS BINARY)

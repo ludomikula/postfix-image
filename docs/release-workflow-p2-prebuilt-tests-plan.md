@@ -4,7 +4,7 @@
 
 ## Why
 
-`setup()` builds `nxmail-postfix:test` and `nxmail-postfix:tools` itself (`tests/run.py:1328-1329`). The tests use these two names everywhere, and also
+`setup()` builds `postfix-image:test` and `postfix-image:tools` itself (`tests/run.py:1328-1329`). The tests use these two names everywhere, and also
 derive three images from the first (`:216`, `:1227`, `:1255`). In a workflow the second build would run on another machine at another time, so it could hold other packages than the
 image that gets published. The suite must be able to take the two images as they are.
 
@@ -37,7 +37,7 @@ and in `setup()`:
 - The image names stay fixed; `CLAUDE.md` says so and the Compose project relies on fixed names too. The workflow tags its build with these names.
 - A missing image raises in `image_id`, before `teardown()` and before any container starts. Nothing is built as a substitute.
 - The ids in the log connect a test run to an image, also for a developer.
-- The suite never changes the tag `nxmail-postfix:test` when it does not build: the derived images have their own names.
+- The suite never changes the tag `postfix-image:test` when it does not build: the derived images have their own names.
 
 Texts: the header of `tests/run.sh` and `README.md`, section "Tests", get one line about `NXT_PREBUILT=1`; `CLAUDE.md` gets it in "Commands".
 
@@ -87,14 +87,14 @@ Texts: `README.md`, section "Tests", says that a critical or high finding fails 
 ( set -eu
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
-  docker build -q -t nxmail-postfix:test .
-  docker build -q --target builder -t nxmail-postfix:tools .
-  before=$(docker image inspect -f '{{.Id}}' nxmail-postfix:test)
+  docker build -q -t postfix-image:test .
+  docker build -q --target builder -t postfix-image:tools .
+  before=$(docker image inspect -f '{{.Id}}' postfix-image:test)
   NXT_PREBUILT=1 tests/run.sh t01 t25 > "$work/log" 2>&1 || { cat "$work/log"; exit 1; }
-  after=$(docker image inspect -f '{{.Id}}' nxmail-postfix:test)
+  after=$(docker image inspect -f '{{.Id}}' postfix-image:test)
   test -n "$before"
   test "$before" = "$after"
-  grep -F "nxmail-postfix:test $before" "$work/log"
+  grep -F "postfix-image:test $before" "$work/log"
   test "$(grep -cE '^== t(01|25) ' "$work/log")" -eq 3
   grep -Fx '0 failed check(s)' "$work/log"
   tests/run.sh t25
@@ -109,10 +109,10 @@ Then `tests/run.sh t26`; expected today: `findings: 0`, both new lines `ok`, exi
 
 | Break | Expected |
 |---|---|
-| `docker rmi nxmail-postfix:tools`, then `NXT_PREBUILT=1 tests/run.sh t25` | "No such image", exit 1, nothing started |
-| tag another image as `nxmail-postfix:test` (`FROM nxmail-postfix:test` plus one executable), then `NXT_PREBUILT=1 tests/run.sh t25` | `FAIL files equal the reviewed list; extra {…}`, exit 1. This shows that the suite tests the given image and does not build its own |
+| `docker rmi postfix-image:tools`, then `NXT_PREBUILT=1 tests/run.sh t25` | "No such image", exit 1, nothing started |
+| tag another image as `postfix-image:test` (`FROM postfix-image:test` plus one executable), then `NXT_PREBUILT=1 tests/run.sh t25` | `FAIL files equal the reviewed list; extra {…}`, exit 1. This shows that the suite tests the given image and does not build its own |
 | the same without `NXT_PREBUILT` | passes, because the suite builds the image again |
-| tag as `nxmail-postfix:test` an image whose `/lib/apk/db/installed` names an old OpenSSL with known high findings, then `NXT_PREBUILT=1 tests/run.sh t26` | `FAIL no critical or high finding [...]`, exit 1. It shows the real scan and not only the made-up list. Which version has such a finding is to be looked up then |
+| tag as `postfix-image:test` an image whose `/lib/apk/db/installed` names an old OpenSSL with known high findings, then `NXT_PREBUILT=1 tests/run.sh t26` | `FAIL no critical or high finding [...]`, exit 1. It shows the real scan and not only the made-up list. Which version has such a finding is to be looked up then |
 
 The second case also shows what blocks a publication in phase 5: `main()` returns 1 as soon as one check failed (`tests/run.py:1394`).
 

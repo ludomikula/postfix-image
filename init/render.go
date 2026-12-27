@@ -25,7 +25,8 @@ const (
 	fileMaster = "master.cf"
 )
 
-var lookupFiles = []string{"pgsql-domains.cf", "pgsql-sender-domains.cf", "pgsql-mailboxes.cf", "pgsql-aliases.cf", "pgsql-sender-owners.cf"}
+// The connection settings of every database type, used by the lookup templates.
+const connectionTemplate = "connection.tmpl"
 
 // Loopback addresses are let through postscreen at once, for the healthcheck.
 const loopbackAccess = "cidr:{ { 127.0.0.1/32 permit }, { ::1/128 permit } }"
@@ -37,6 +38,7 @@ type renderData struct {
 	ServiceAddr, ServiceClients           string
 	ServiceSocket, SubmissionSocket       string
 	StatsSocket                           string
+	DatabaseTimeout                       string
 }
 
 // Socket services. master puts a public unix service below public/.
@@ -61,7 +63,7 @@ func newRenderData(s *Settings, l layout, configDir string) renderData {
 		AccessList:    loopbackAccess,
 		DNSBLSites:    strings.Join(s.DNSBLSites, " "),
 		ServiceSocket: serviceSocketService, SubmissionSocket: submissionSocketService,
-		StatsSocket: statsSocketService,
+		StatsSocket: statsSocketService, DatabaseTimeout: databaseTimeout,
 	}
 	if s.AccessFile != "" {
 		d.AccessList += " cidr:" + s.AccessFile
@@ -78,7 +80,7 @@ func newRenderData(s *Settings, l layout, configDir string) renderData {
 }
 
 func expand(name string, data renderData) (string, error) {
-	t, err := template.ParseFS(templates, "config/"+name+".tmpl")
+	t, err := template.ParseFS(templates, "config/"+name+".tmpl", "config/"+connectionTemplate)
 	if err != nil {
 		return "", fail(ExitRuntimeLayout, "template %s: %v", name, err)
 	}
@@ -93,7 +95,7 @@ func expand(name string, data renderData) (string, error) {
 func renderAll(s *Settings, l layout, configDir string, o overrides) (map[string]string, error) {
 	data := newRenderData(s, l, configDir)
 	files := map[string]string{}
-	for _, name := range append([]string{fileMain, fileMaster}, lookupFiles...) {
+	for _, name := range append([]string{fileMain, fileMaster}, s.DB.files()...) {
 		text, err := expand(name, data)
 		if err != nil {
 			return nil, err
@@ -117,8 +119,8 @@ func renderAll(s *Settings, l layout, configDir string, o overrides) (map[string
 	return files, nil
 }
 
-// writeFiles writes the rendered files for the group gid. They hold no secret of
-// their own: the database password is in the password file.
+// writeFiles writes the rendered files for the group gid. With MySQL the lookup
+// files hold the database password: see checkPasswordTarget.
 func writeFiles(dir string, files map[string]string, gid int) (err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fail(ExitRuntimeLayout, "create %s: %v", dir, err)
