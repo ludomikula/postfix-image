@@ -14,6 +14,7 @@ Go is run in a container, not on the host.
 docker pull alpine:latest && docker build --no-cache-filter builder -t postfix-image:dev .    # gofmt check, go vet, unit tests, image
 
 python3 ci/test_release.py && python3 ci/test_scripts.py    # release tooling (on the host, needs jq)
+python3 tests/test_findings.py                              # the list of accepted scan findings
 
 # unit tests and lint without building the image
 docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOLCHAIN=local \
@@ -49,7 +50,7 @@ Integration suite:
 
 ### Releases (`.github/workflows/`, `ci/`)
 
-`release.yml` (daily, weekly refresh, manual) calls `release-image.yml`: check, build, test, then publish or repair. A refresh publishes only if `ci/release.py compare` finds the built image different from the published one; otherwise only the scan (t26) runs. `ci/served.sh` lets a re-run `publish` finish without pushing. `publish` pushes the build tag, signs origin and list of contents (`ci/sbom.sh`) for the digest the push named, and only then sets the other tags with `ci/repair.sh`; `repair` first checks both signatures with `ci/signed.sh`. After a good scheduled daily run (first attempt only, and only with the secret `HEARTBEAT_URL`), `release.yml` pings the monitor with `ci/heartbeat.sh`. The permanent build tag (also the name of the GitHub release) is chosen in `build`, and `publish` never writes it twice. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both unit test files before anything else. A commit that changes the image is published by the next weekly run; `force` publishes at once.
+`release.yml` (daily, weekly refresh, manual) calls `release-image.yml`: check, build, test, then publish or repair. A refresh publishes only if `ci/release.py compare` finds the built image different from the published one; otherwise only the scan (t26) runs. `ci/served.sh` lets a re-run `publish` finish without pushing. `publish` pushes the build tag, signs origin and list of contents (`ci/sbom.sh`) for the digest the push named, and only then sets the other tags with `ci/repair.sh`; `repair` first checks both signatures with `ci/signed.sh`. After a good scheduled daily run (first attempt only, and only with the secret `HEARTBEAT_URL`), `release.yml` pings the monitor with `ci/heartbeat.sh`. The permanent build tag (also the name of the GitHub release) is chosen in `build`, and `publish` never writes it twice. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both of these unit test files and `tests/test_findings.py` before anything else. A commit that changes the image is published by the next weekly run; `force` publishes at once.
 
 ### `postfix-init` (`init/`)
 
@@ -82,6 +83,7 @@ Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must n
 
 ## Constraints
 
+- Only the user adds, extends or changes an entry in `tests/accepted-findings.json`, in a commit of its own. Propose the text; never write it into the file.
 - The image holds no other service and no shell. Ask before adding anything to it.
 - Port numbers are not configurable.
 - The build fails on unformatted Go and on any function with 0 % coverage except `main` and `execMaster`.

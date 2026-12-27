@@ -140,7 +140,7 @@ release.
 | version | every Postfix package inside the image has the detected version |
 | integration, PostgreSQL | the whole suite |
 | integration, MySQL, MariaDB, SQLite | the tests that depend on accounts, one job each |
-| vulnerability scan | a critical or high finding blocks the release, also when no fixed package exists yet |
+| vulnerability scan | a critical or high finding blocks the release, also when no fixed package exists yet, unless it is listed in [`tests/accepted-findings.json`](tests/accepted-findings.json) as not affecting this image: with a reason, and for at most 30 days |
 
 The integration suite drives a running container with real clients and stand-ins
 for the peers. Delivery, login and the other core cases run over TCP and again
@@ -686,6 +686,7 @@ docker pull alpine:latest && docker build --no-cache-filter builder -t postfix-i
 tests/run.sh                          # the whole suite, PostgreSQL
 NXT_DATABASE=sqlite tests/run.sh      # account tests: mysql, mariadb, sqlite
 python3 ci/test_release.py && python3 ci/test_scripts.py
+python3 tests/test_findings.py
 ```
 
 Without the `docker pull` a build takes the `alpine:latest` that is already there,

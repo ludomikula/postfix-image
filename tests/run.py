@@ -11,7 +11,10 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+
+from findings import BLOCKING_SEVERITIES, accepted_findings, blocking_findings
 
 HERE = Path(__file__).resolve().parent
 IMAGE_DIR = HERE.parent
@@ -27,7 +30,6 @@ PREBUILT = os.environ.get("NXT_PREBUILT") == "1"  # test IMAGE and TOOLS_IMAGE a
 PYTHON = "python:3.14.11-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
 BUSYBOX_FROM = "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
 TRIVY = "aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36"
-BLOCKING_SEVERITIES = ("CRITICAL", "HIGH")  # a finding of these fails t26 and so blocks a release
 POSTFIX = "nxt-postfix"
 
 NET_INT, NET_SUBMIT, NET_EXT = "nxtest-int", "nxtest-submit", "nxtest-ext"
@@ -1288,13 +1290,9 @@ def t25(_):
     sh("docker", "rmi", SHELL_IMAGE)
 
 
-def blocking_findings(findings):
-    """Ids of the critical and high vulnerabilities and secrets."""
-    return [f.get("VulnerabilityID") or f["RuleID"] for f in findings if f["Severity"] in BLOCKING_SEVERITIES]
-
-
 def t26(_):
-    """Vulnerability scan with a database downloaded beforehand; critical and high findings fail."""
+    """Vulnerability scan with a database downloaded beforehand; critical and high findings fail unless accepted."""
+    valid, expired = accepted_findings((HERE / "accepted-findings.json").read_text(), datetime.now(timezone.utc).date())
     cache = WORK / "trivy"
     cache.mkdir(exist_ok=True)
     base = ["docker", "run", "--rm", "-v", f"{cache}:/root/.cache/trivy", "-v", "/var/run/docker.sock:/var/run/docker.sock"]
@@ -1315,11 +1313,19 @@ def t26(_):
     say(f"    findings: {len(findings)}")
     for s in secrets:
         say(f"    SECRET {s['RuleID']} {s['Severity']}")
-    blocking = blocking_findings(findings + secrets)
-    expect(not blocking, f"no critical or high finding: {blocking}")
+    found = {(f["VulnerabilityID"], f["PkgName"]) for f in findings}
+    for (name, package), entry in valid.items():
+        if (name, package) in found:
+            say(f"    ACCEPTED {name} {package} until {entry['expires']}: {entry['reason']}")
+        else:
+            say(f"    UNUSED {name} {package}: the scan no longer reports it, remove the entry")
+    for entry in expired:
+        say(f"    EXPIRED {entry['id']} {entry['package']} since {entry['expires']}")
+    blocking = blocking_findings(findings + secrets, valid)
+    expect(not blocking, f"no critical or high finding that is not accepted: {blocking}")
     sample = [{"VulnerabilityID": s, "Severity": s} for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")]
-    expect(blocking_findings(sample) == list(BLOCKING_SEVERITIES), "control: exactly critical and high findings block")
-    expect(blocking_findings([{"RuleID": "key", "Severity": "HIGH"}]) == ["key"], "control: a high secret blocks")
+    expect(blocking_findings(sample, {}) == list(BLOCKING_SEVERITIES), "control: exactly critical and high findings block")
+    expect(blocking_findings([{"RuleID": "key", "Severity": "HIGH"}], {}) == ["key"], "control: a high secret blocks")
     expect(packages.get("alpine", 0) > 0, "Alpine packages detected")
     expect(packages.get("gobinary", 0) > 0, "the Go program detected")
     sh("docker", "build", "-q", "-t", "postfix-image:nodb", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nRUN mkdir /empty && : > /empty/installed\nFROM {IMAGE}\nCOPY --from=b /empty/installed /lib/apk/db/installed\n")
