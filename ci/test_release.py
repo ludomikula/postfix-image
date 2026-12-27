@@ -203,8 +203,8 @@ PULL = f"docker pull {REPOSITORY}@{NEW}"
 
 
 class GitHubRelease(unittest.TestCase):
-    def create(self, releases=(), refs=(), version=V, digest=NEW, listing=None, labels=f"{REPO_URL} {REVISION}"):
-        """Runs github_release against stand-ins for gh and docker. Returns the tag and the create call."""
+    def create(self, releases=(), refs=(), version=V, digest=NEW, tag=TAG, listing=None, labels=f"{REPO_URL} {REVISION}"):
+        """Runs github_release against stand-ins for gh and docker. Returns whether it created one, and the create call."""
         text = b"P:postfix\nV:3.11.8-r0\nL:IPL-1.0 EPL-2.0\n\nP:musl\nV:1.2.6-r7\nL:MIT\n\n"
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode="w") as tar:
@@ -221,21 +221,22 @@ class GitHubRelease(unittest.TestCase):
                 return "".join(f"refs/tags/{r}\n" for r in refs).encode()
             return {"create": b"c1\n", "cp": archive.getvalue(), "image": f"{labels}\n".encode()}.get(args[1], b"")
 
-        tag = release.github_release("o/r", REPOSITORY, version, digest, COMMIT, DAY, execute)
+        new = release.github_release("o/r", REPOSITORY, version, digest, COMMIT, tag, execute)
         created = [c for c in self.calls if c[:3] == ("gh", "release", "create")]
-        print(f"  releases={[r[0] for r in releases]} refs={list(refs)} {version} -> {tag}")
-        self.assertEqual(len(created), 0 if tag is None else 1)
-        return tag, dict(zip(created[0][4::2], created[0][5::2])) if created else {}, created
+        print(f"  releases={[r[0] for r in releases]} refs={list(refs)} {version} {tag} -> {new}")
+        self.assertEqual(len(created), 1 if new else 0)
+        return new, dict(zip(created[0][4::2], created[0][5::2])) if created else {}, created
 
     def test_first_release(self):
-        tag, options, created = self.create()
-        self.assertEqual(tag, TAG)
+        new, options, created = self.create()
+        self.assertTrue(new)
+        self.assertEqual(created[0][3], TAG)
         self.assertEqual(options["--repo"], "o/r")
         self.assertEqual(options["--target"], COMMIT)
         self.assertEqual(options["--title"], f"Postfix {V} (2026-12-27)")
         self.assertEqual(created[0][-1], "--latest=true")
         notes = options["--notes"]
-        for part in (PULL, f"Built from {SOURCE}.", "hub.docker.com/r/example/postfix/tags", "| `musl` | 1.2.6-r7 | MIT |"):
+        for part in (PULL, f"`{TAG}` and the digest name this image", f"Built from {SOURCE}.", "hub.docker.com/r/example/postfix/tags", "| `musl` | 1.2.6-r7 | MIT |"):
             self.assertIn(part, notes)
         self.assertLess(notes.index("| `musl`"), notes.index("| `postfix`"))
         self.assertIn(("docker", "pull", "-q", f"{REPOSITORY}@{NEW}"), self.calls)
@@ -246,13 +247,24 @@ class GitHubRelease(unittest.TestCase):
         for labels in (" ", f"{REPO_URL} ", f" {REVISION}"):
             self.assertNotIn("Built from", self.create(labels=labels)[1]["--notes"])
 
-    def test_a_digest_gets_one_release(self):
-        self.assertIsNone(self.create(releases=[(TAG, f"x\n{PULL}\n")])[0])
-        self.assertEqual(self.create(releases=[(TAG, f"docker pull {REPOSITORY}@{OLD}")])[0], f"{TAG}-2")
+    def test_a_build_tag_gets_one_release(self):
+        self.assertFalse(self.create(releases=[(TAG, f"x\n{PULL}\n")])[0])
+        self.assertTrue(self.create(releases=[(TAG, f"x\n{PULL}\n")], tag=f"{TAG}-2")[0])
+        self.assertTrue(self.create(releases=[(TAG, f"docker pull {REPOSITORY}@{OLD}")], tag=f"{TAG}-2")[0])
 
-    def test_taken_tags_are_skipped(self):
-        self.assertEqual(self.create(releases=[(TAG, None)], refs=[f"{TAG}-2"])[0], f"{TAG}-3")
-        self.assertEqual(self.create(refs=[TAG])[0], f"{TAG}-2")
+    def test_only_the_whole_pull_line_names_an_image(self):
+        self.assertTrue(release.names_image(f"x\r\n{PULL}\r\ny", REPOSITORY, NEW))
+        for body in ("", f"docker pull other{REPOSITORY}@{NEW}", f"{REPOSITORY}@{NEW}", f"{PULL}0"):
+            self.assertFalse(release.names_image(body, REPOSITORY, NEW))
+
+    def test_a_taken_tag_is_refused(self):
+        for taken in ({"releases": [(TAG, None)]}, {"refs": [TAG]}):
+            with self.assertRaises(release.ReleaseError):
+                self.create(**taken)
+            self.assertNotIn(("gh", "release"), [c[:2] for c in self.calls])
+
+    def test_the_title_has_the_day_of_the_tag(self):
+        self.assertEqual(self.create(tag="3.11.8-r0-20270103-2")[1]["--title"], f"Postfix {V} (2027-01-03)")
 
     def test_latest_is_never_a_lower_version(self):
         newer = [("3.11.10-r0-20261201", ""), ("not-a-release-tag", "")]
@@ -262,10 +274,43 @@ class GitHubRelease(unittest.TestCase):
 
     def test_refused(self):
         for changes in ({"version": "3.11"}, {"digest": ""}, {"digest": "sha256:abc"},
+                        {"tag": ""}, {"tag": V}, {"tag": "3.11.7-r0-20261227"},
                         {"listing": b"not json\n"}, {"listing": b'["one"]\n'}):
             with self.assertRaises(release.ReleaseError):
                 self.create(**changes)
             self.assertNotIn(("gh", "release"), [c[:2] for c in self.calls])
+
+
+class BuildTag(unittest.TestCase):
+    def test_first_free_name(self):
+        for published, taken, want in (({V: OLD}, (), TAG), ({TAG: OLD}, (), f"{TAG}-2"), ({}, (TAG,), f"{TAG}-2"),
+                                       ({TAG: OLD}, (f"{TAG}-2",), f"{TAG}-3"), ({"3.11.8-r0-20261226": OLD}, (), TAG)):
+            self.assertEqual(release.build_tag(published, V, DAY, taken), (want, True))
+        with self.assertRaises(release.ReleaseError):
+            release.build_tag({}, "3.11", DAY, ())
+
+    def test_a_published_build_keeps_its_name(self):
+        published = {V: NEW, TAG: OLD, "3.11.8-r0-20261201-10": NEW, "3.11.8-r0-20261201-2": NEW, "3.11.7-r0-20261101": NEW}
+        self.assertEqual(release.build_tag(published, V, DAY, (), NEW), ("3.11.8-r0-20261201-2", False))
+        self.assertEqual(release.build_tag({V: NEW}, V, DAY, (), NEW), (TAG, True))
+
+    def test_a_published_build_takes_the_name_of_its_release(self):
+        old = "3.11.8-r0-20261201"
+        for published, released, want in (({V: NEW}, [f"{old}-2", old, "3.11.7-r0-20261101", "v9"], (old, True)),
+                                          ({V: NEW, TAG: NEW}, [old], (TAG, False)), ({V: NEW, old: OLD}, [old], (TAG, True))):
+            self.assertEqual(release.build_tag(published, V, DAY, (old,), NEW, released), want)
+
+    def test_a_set_name_is_not_free(self):
+        release.check_free({V: OLD}, TAG)
+        for tag in (TAG, "", V):
+            with self.assertRaises(release.ReleaseError):
+                release.check_free({TAG: OLD}, tag)
+
+    def test_decide_ignores_build_tags(self):
+        def never(digest):
+            self.fail(f"{digest} was read")
+        self.assertEqual(release.decide({**tags(*ALL), TAG: NEW, "9.9.9-r0-20261227": NEW}, V, False, never)[0], "none")
+        self.assertEqual(release.decide({TAG: NEW}, V, False, never)[:2], ("publish", ALL))
 
 
 def archive_of(members):
@@ -429,13 +474,40 @@ class Command(unittest.TestCase):
 
     def test_github_release_command(self):
         argv = ["release.py", "github-release", "--image", REPOSITORY, "--version", V, "--repository", "o/r",
-                "--digest", NEW, "--commit", COMMIT]
-        for result, said in ((TAG, f"created the release {TAG}"), (None, "already has a release")):
+                "--digest", NEW, "--commit", COMMIT, "--tag", TAG]
+        for result, said in ((True, f"created the release {TAG}"), (False, "already has a release")):
             with mock.patch("sys.argv", argv), mock.patch.object(release, "github_release", return_value=result) as create, \
                     contextlib.redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(release.main(), 0)
             self.assertIn(said, out.getvalue())
-            self.assertEqual(create.call_args.args[:5], ("o/r", REPOSITORY, V, NEW, COMMIT))
+            self.assertEqual(create.call_args.args, ("o/r", REPOSITORY, V, NEW, COMMIT, TAG))
+
+    def build_tag(self, *options, published, releases=()):
+        argv = ["release.py", *options, "--image", REPOSITORY]
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "out"
+            with mock.patch("sys.argv", argv), mock.patch.dict("os.environ", GITHUB_OUTPUT=str(out)), \
+                    mock.patch.object(release, "published_tags", return_value=published), \
+                    mock.patch.object(release, "github_tags", return_value=(dict(releases), set(dict(releases)))), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = release.main()
+            return code, out.read_text() if out.exists() else ""
+
+    def test_build_tag_commands(self):
+        command = ("build-tag", "--version", V, "--repository", "o/r")
+        code, written = self.build_tag(*command, published={})
+        self.assertRegex(written, rf"\Abuild_tag=({V}-\d{{8}})\nmissing=\1\n\Z")
+        self.assertEqual(self.build_tag(*command, "--digest", NEW, published={TAG: NEW}), (0, f"build_tag={TAG}\nmissing=\n"))
+        old = {"3.11.8-r0-20261201": f"x\n{PULL}\n"}
+        self.assertEqual(self.build_tag(*command, "--digest", NEW, published={V: NEW}, releases=old),
+                         (0, "build_tag=3.11.8-r0-20261201\nmissing=3.11.8-r0-20261201\n"))
+        self.assertNotIn("20261201", self.build_tag(*command, published={V: NEW}, releases=old)[1])
+        with mock.patch.object(release, "datetime") as clock:
+            clock.datetime.now.return_value.date.return_value = DAY
+            self.assertEqual(self.build_tag(*command, "--digest", OLD, published={V: OLD}, releases=old),
+                             (0, f"build_tag={TAG}\nmissing={TAG}\n"))
+        self.assertEqual(self.build_tag("check-free", "--tag", TAG, published={V: OLD}), (0, ""))
+        self.assertEqual(self.build_tag("check-free", "--tag", TAG, published={TAG: OLD}), (1, ""))
 
     def test_run(self):
         self.assertEqual(release.run("true"), b"")

@@ -79,18 +79,19 @@ The version is the one of Alpine's `postfix` package, not of postfix.org.
 
 | Tag | Example | Moves when |
 |---|---|---|
+| build: version, revision and day | `3.11.8-r0-20261227` (`-2` for a second build of a day) | never |
 | version with package revision | `3.11.8-r0` | a weekly run with changes, or a forced run, rebuilds that version |
 | version | `3.11.8` | a new package revision or a rebuild |
 | `latest` | | a newer version or a rebuild of the newest one; never to a lower version |
 
-For an image that never changes, pull by digest.
+For an image that never changes use the build tag, or the digest if you do not want to
+rely on this workflow or on Docker Hub.
 
 Each newly pushed image also gets a
 [GitHub release](https://github.com/ludomikula/postfix-image/releases) with its
 digest, the commit it was built from (also in the image's
 `org.opencontainers.image.source` and `.revision` labels) and the packages in it with their licenses.
-The release is named after the package version and the day, such as
-`3.11.8-r0-20261227`.
+The release has the same name as the build tag.
 
 - A commit that changes the image is published by the next run that builds: the
   weekly one, a forced one, or the daily one if Alpine has a newer Postfix that day.
