@@ -1,7 +1,9 @@
 # Builds, tests and publishes the image when Alpine offers a newer Postfix package, or, on a refresh, when
 # the image would differ from the published one.
-# The release job needs a caller that grants `contents: write`.
-# It always uses this repository at the commit of this file, whoever calls it.
+# The release job needs a caller that grants `contents: write`, publish one that grants `id-token: write` and
+# `attestations: write`.
+# It always uses this repository at the commit of this file, whoever calls it. A caller in another repository gets
+# signatures that name its own commit as the source, and must use this file at main for repair to accept them.
 name: Release image
 
 on:
@@ -37,6 +39,7 @@ env:
   TEST_IMAGE: postfix-image:test
   TOOLS_IMAGE: postfix-image:tools
   ARCHIVE: images.tar
+  SBOM: sbom.spdx.json
 
 jobs:
   check:
@@ -125,10 +128,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
       - run: docker save -o "$ARCHIVE" "$TEST_IMAGE" "$TOOLS_IMAGE"
+      - run: ci/sbom.sh "$TEST_IMAGE" "$SBOM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: images
-          path: ${{ env.ARCHIVE }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.SBOM }}
           if-no-files-found: error
           retention-days: 3
 
@@ -188,6 +194,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # a signing certificate for this run
+      attestations: write
     env:
       IMAGE_ID: ${{ needs.build.outputs.image_id }}
       BUILD_TAG: ${{ needs.build.outputs.build_tag }}
@@ -243,33 +253,68 @@ jobs:
           python3 ci/release.py check-free --image "$IMAGE" --tag "$BUILD_TAG"
           echo "missing=$BUILD_TAG" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        if: steps.served.outputs.served != 'true'
         with:
           username: ${{ secrets.DOCKER_LOGIN }}
           password: ${{ secrets.DOCKER_TOKEN }}
-      - name: Push
-        if: steps.served.outputs.served != 'true'
+      # The order matters: no tag that people follow may point to an image without signatures.
+      - id: push
+        name: Push the permanent tag
+        if: steps.tag.outputs.missing != ''
         run: |
-          # shellcheck disable=SC2086 # one argument for each tag
-          ci/push.sh "$TEST_IMAGE" "$IMAGE" $TAGS
-        env:
-          TAGS: ${{ steps.tag.outputs.missing }} ${{ steps.decide.outputs.tags }}
+          digest=$(ci/push.sh "$TEST_IMAGE" "$IMAGE" "$BUILD_TAG")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - id: pushed
         name: The digest of the pushed image
         run: |
-          # The tags are set by now, so a passing registry error must not lose the release.
-          for attempt in 1 2 3 4 5; do
-            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$BUILD_TAG") && break
-            [ "$attempt" != 5 ] || exit 1
-            sleep 15
-          done
+          # The digest the push named. An attempt that pushed nothing has to ask the registry for it.
+          digest=$PUSHED
+          if [ -z "$digest" ]; then
+            # Everything after this needs the digest, so a passing registry error must not stop it.
+            for attempt in 1 2 3 4 5; do
+              digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$BUILD_TAG") && break
+              [ "$attempt" != 5 ] || exit 1
+              sleep 15
+            done
+          fi
+          # Asked by digest: this very manifest holds the tested image, whatever the tag shows by now.
+          ci/served.sh "$IMAGE" "$IMAGE_ID" "@$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        env:
+          PUSHED: ${{ steps.push.outputs.digest }}
+      # Also if every tag was set already: that is known only for the content, not for the signed manifest.
+      - name: Sign where the image comes from
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.pushed.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Sign what is in it
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: docker.io/${{ env.IMAGE }}
+          subject-digest: ${{ steps.pushed.outputs.digest }}
+          sbom-path: ${{ env.SBOM }}
+          push-to-registry: true
+          create-storage-record: false
+      # Not pushed again but copied inside the registry: the signatures are for this digest. No decision was made if
+      # every tag was set already.
+      - name: Set the tags that move
+        run: |
+          # shellcheck disable=SC2086 # one argument for each tag
+          ci/repair.sh "$IMAGE" "$DIGEST" $TAGS
+        env:
+          DIGEST: ${{ steps.pushed.outputs.digest }}
+          TAGS: ${{ steps.decide.outputs.tags || steps.applicable.outputs.tags }}
 
   repair:
     needs: check
     if: needs.check.outputs.action == 'repair' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
     # Empty unless this run set tags: then there is nothing to release.
     outputs:
       version: ${{ steps.decide.outputs.action == 'repair' && steps.alpine.outputs.version || '' }}
@@ -288,6 +333,14 @@ jobs:
         run: python3 ci/release.py decide --image "$IMAGE" --version "$VERSION"
         env:
           VERSION: ${{ steps.alpine.outputs.version }}
+      # The image comes from Docker Hub: whoever has the token could have put another one there.
+      - name: This workflow has signed the published image
+        if: steps.decide.outputs.action == 'repair'
+        run: ci/signed.sh "$IMAGE" "$DIGEST" "$GITHUB_REPOSITORY" "$WORKFLOW_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.decide.outputs.digest }}
+          WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
       - id: tag
         name: The permanent tag of the published build, or a new one
         if: steps.decide.outputs.action == 'repair'
