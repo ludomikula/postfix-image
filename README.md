@@ -90,7 +90,8 @@ rely on this workflow or on Docker Hub.
 Each newly pushed image also gets a
 [GitHub release](https://github.com/ludomikula/postfix-image/releases) with its
 digest, the commit it was built from (also in the image's
-`org.opencontainers.image.source` and `.revision` labels) and the packages in it with their licenses.
+`org.opencontainers.image.source` and `.revision` labels) and the packages in it with their licenses and, where a package's record
+names it, a link to its build recipe.
 The release has the same name as the build tag.
 
 - A commit that changes the image is published by the next run that builds: the
@@ -683,4 +684,7 @@ The files in this repository are under the [MIT License](LICENSE).
 That license does not cover the software packaged in the image, such as Postfix,
 OpenSSL and the database client libraries. Each package keeps its own license,
 some of them GPL or LGPL; the image lists them in `/lib/apk/db/installed`, on the
-lines starting with `L:`.
+lines starting with `L:`. For each package whose record names one, the release
+notes link the Alpine build recipe it was built from; the `APKBUILD` there names
+the upstream source archives. `postfix-init` is built from this repository with the
+Go version in the `Dockerfile`.
