@@ -1,3 +1,6 @@
 # Python caches
 __pycache__/
 *.py[cod]
+
+# Local notes, not part of the repository
+/docs/
