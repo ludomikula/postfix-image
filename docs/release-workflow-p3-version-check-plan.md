@@ -295,7 +295,7 @@ if __name__ == "__main__":
 python3 ci/test_release.py &&
 python3 ci/release.py alpine &&
 python3 ci/release.py decide --image ludomikula/postfix --version 3.11.8-r0 &&
-python3 ci/release.py verify --image nxmail-postfix:test --version 3.11.8-r0; echo "exit $?"
+python3 ci/release.py verify --image postfix-image:test --version 3.11.8-r0; echo "exit $?"
 ```
 
 The first is an offline test. `alpine` and `verify` need Docker, `alpine` and `decide` the network; none changes anything on Docker Hub.
@@ -307,7 +307,7 @@ Expected today: `OK`; `version=3.11.8-r0` and `alpine_release=3.25.1`; `action=p
 | Command or change | Seen while planning |
 |---|---|
 | `decide --image ludomikula/no-such-repo --version 3.11.8-r0` | "404, the repository is missing or private", exit 1 |
-| `verify --image nxmail-postfix:test --version 3.11.8-r1` | "holds {'postfix': '3.11.8-r0', …}, expected 3.11.8-r1", exit 1 |
+| `verify --image postfix-image:test --version 3.11.8-r1` | "holds {'postfix': '3.11.8-r0', …}, expected 3.11.8-r1", exit 1 |
 | `verify` on an image built with `ALPINE_IMAGE=alpine:3.23` | "holds {'postfix': '3.10.15-r0', …}", exit 1 |
 | `check-push --image ludomikula/postfix` without a login | "HTTP 401", exit 1 |
 | 404 returned as an empty list; higher version tags ignored; the version behind a tag ignored; the repair source not checked; an unfinished push ignored; `count` not compared; versions compared as text; `verify` always true; edge accepted | each of these nine changes to the script made the unit tests fail; restored, they pass |

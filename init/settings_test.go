@@ -4,7 +4,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 	"testing"
 )
 
@@ -100,36 +99,6 @@ func TestLoadServiceGroup(t *testing.T) {
 				t.Fatalf("duplicates must be removed: %v", s.ServiceClients)
 			}
 		})
-	}
-}
-
-func TestDatabaseURI(t *testing.T) {
-	got, err := databaseURI("postgresql://postfix_ro@/mail?host=/run/mail/pg")
-	requireCode(t, err, ExitOK)
-	want := "postgresql://postfix_ro@/mail?host=/run/mail/pg&passfile=/run/secrets/pgpass&connect_timeout=5"
-	if got != want {
-		t.Fatalf("got %s", got)
-	}
-	got, err = databaseURI("postgres://postfix_ro@db/mail?connect_timeout=9")
-	requireCode(t, err, ExitOK)
-	if !strings.HasSuffix(got, "connect_timeout=9&passfile=/run/secrets/pgpass") {
-		t.Fatalf("got %s", got)
-	}
-	got, err = databaseURI("postgresql://postfix_ro@db/mail")
-	requireCode(t, err, ExitOK)
-	if !strings.Contains(got, "/mail?passfile=") {
-		t.Fatalf("got %s", got)
-	}
-	for _, bad := range []string{
-		"postgresql://postfix_ro:secretpw@db/mail", "postgresql://postfix_ro@db/mail?password=secretpw",
-		"postgresql://postfix_ro@db/mail?PassFile=/tmp/x", "postgresql://db/mail", "postgresql://postfix_ro@db",
-		"postgresql://postfix_ro@db/mail?a=%zz", "postgresql://postfix_ro@db/mail {x}", "http://u@db/mail", "://",
-	} {
-		_, err := databaseURI(bad)
-		requireCode(t, err, ExitInvalidValue)
-		if strings.Contains(err.Error(), "secretpw") {
-			t.Fatalf("the message repeats the password: %v", err)
-		}
 	}
 }
 

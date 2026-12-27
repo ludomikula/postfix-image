@@ -1,0 +1,2 @@
+{{template "sqlite" .}}
+query = SELECT m.local_part || '@' || m.domain FROM aliases a JOIN domains ad ON ad.name = a.domain JOIN mailboxes m ON m.id = a.mailbox_id JOIN domains md ON md.name = m.domain WHERE a.domain = '%d' AND a.local_part = '%u' AND a.active AND ad.active AND m.active AND md.active

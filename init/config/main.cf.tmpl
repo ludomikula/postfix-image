@@ -21,12 +21,12 @@ mynetworks =
 relay_domains =
 parent_domain_matches_subdomains =
 
-virtual_mailbox_domains = proxy:pgsql:{{.ConfigDir}}/pgsql-domains.cf
-virtual_mailbox_maps = proxy:pgsql:{{.ConfigDir}}/pgsql-mailboxes.cf
-virtual_alias_maps = inline:{ { postmaster = {{.S.Postmaster}} } }, proxy:pgsql:{{.ConfigDir}}/pgsql-aliases.cf
+virtual_mailbox_domains = proxy:{{.S.DB.Type}}:{{.ConfigDir}}/{{.S.DB.Type}}-domains.cf
+virtual_mailbox_maps = proxy:{{.S.DB.Type}}:{{.ConfigDir}}/{{.S.DB.Type}}-mailboxes.cf
+virtual_alias_maps = inline:{ { postmaster = {{.S.Postmaster}} } }, proxy:{{.S.DB.Type}}:{{.ConfigDir}}/{{.S.DB.Type}}-aliases.cf
 virtual_alias_domains =
-smtpd_sender_login_maps = proxy:pgsql:{{.ConfigDir}}/pgsql-sender-owners.cf
-service_sender_domains = proxy:pgsql:{{.ConfigDir}}/pgsql-sender-domains.cf
+smtpd_sender_login_maps = proxy:{{.S.DB.Type}}:{{.ConfigDir}}/{{.S.DB.Type}}-sender-owners.cf
+service_sender_domains = proxy:{{.S.DB.Type}}:{{.ConfigDir}}/{{.S.DB.Type}}-sender-domains.cf
 proxy_read_maps = $virtual_mailbox_domains $virtual_mailbox_maps $virtual_alias_maps $smtpd_sender_login_maps $service_sender_domains
 virtual_transport = lmtp:{{.S.LMTPTarget}}
 virtual_mailbox_limit = 0

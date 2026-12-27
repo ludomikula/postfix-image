@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,8 +21,8 @@ OVERRIDE = WORK / "override"
 SECRETS = WORK / "secrets"
 CERTS = WORK / "certs"
 
-IMAGE = "nxmail-postfix:test"
-TOOLS_IMAGE = "nxmail-postfix:tools"
+IMAGE = "postfix-image:test"
+TOOLS_IMAGE = "postfix-image:tools"
 PREBUILT = os.environ.get("NXT_PREBUILT") == "1"  # test IMAGE and TOOLS_IMAGE as they are
 PYTHON = "python:3.14.11-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
 BUSYBOX_FROM = "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
@@ -36,7 +37,7 @@ TRUSTED_CLIENT = "10.231.62.20"
 UNTRUSTED_CLIENT = "10.231.62.21"
 DNS_ADDR = "10.231.61.53"
 NET_PUB, PUB_ADDR, PUB_DNS = "nxtest-pub", "203.0.113.10", "203.0.113.53"
-SHELL_IMAGE = "nxmail-postfix:busybox"
+SHELL_IMAGE = "postfix-image:busybox"
 
 LOGIN_PASSWORD = "test-login-password"
 DB_PASSWORD = "test-db-password"
@@ -44,6 +45,46 @@ RELAY_PASSWORD = "test-relay-password"
 MARKER = "MARKERinlineSecret"
 TOKEN = "good-token-SECRETVALUE"
 MYSQL_PASSWORD, LDAP_PASSWORD = "test-mysql-password", "test-ldap-password"  # compose.yml, ldap/slapd.conf
+MYSQL_RO_PASSWORD = "test-ro # pw's \"x\""  # mysql/01-accounts.sql; the characters must survive the lookup file
+SQLITE_DIR = "/run/mail-sqlite"  # in the sqlite service
+MASKED = "password = (value not shown)"
+NO_ANSWER = 60  # seconds in which a lookup without a time limit must not answer
+
+
+@dataclass(frozen=True)
+class Database:
+    """How the tests reach one account database."""
+    type: str            # Postfix lookup type, the prefix of the lookup files
+    service: str         # Compose service
+    tcp: str             # POSTFIX_DB_URI for each transport
+    unix: str            # empty: there is one way only
+    client: tuple        # command in the service that takes a statement as last argument
+
+
+def mysql_server(service, client):
+    return Database("mysql", service, f"mysql://postfix_ro@{service}:3306/mail?ssl-ca=/run/secrets/{service}-ca.crt",
+                    "mysql://postfix_ro@/mail?socket=/run/mail/mysql/mysql.sock",
+                    (client, "--socket=/run/mail-mysql/mysql.sock", "-uroot", "-ptest-superuser-password", "mail", "-e"))
+
+
+DATABASES = {
+    "postgresql": Database("pgsql", "postgres", "postgresql://postfix_ro@postgres:5432/mail",
+                           "postgresql://postfix_ro@/mail?host=/run/mail/pg",
+                           ("env", "PGPASSWORD=test-superuser-password", "psql", "-q", "-U", "postgres", "-d", "mail",
+                            "-v", "ON_ERROR_STOP=1", "-c")),
+    "mysql": mysql_server("mysql", "mysql"),
+    "mariadb": mysql_server("mariadb", "mariadb"),
+    "sqlite": Database("sqlite", "sqlite", "sqlite:///run/mail/sqlite/mail.db", "", ("python3", "-I", "/sqlite/database.py")),
+}
+DATABASE = os.environ.get("NXT_DATABASE", "postgresql")
+
+
+def database():
+    return DATABASES[DATABASE]
+
+
+def sql(statement):
+    compose("exec", "-T", database().service, *database().client, statement)
 
 ANN, BOB = "ann@example.test", "bob@example.test"
 OUTSIDE = "someone@remote.test"
@@ -110,8 +151,7 @@ def base_env(transport):
     env = {
         "POSTFIX_HOSTNAME": "mx.example.test",
         "POSTFIX_POSTMASTER": ANN,
-        "POSTFIX_DB_URI": "postgresql://postfix_ro@/mail?host=/run/mail/pg" if unix
-        else "postgresql://postfix_ro@postgres:5432/mail",
+        "POSTFIX_DB_URI": database().unix if unix and database().unix else database().tcp,
         "POSTFIX_LMTP_TARGET": "unix:/run/mail/lmtp/lmtp.sock" if unix else "inet:dovecot:3124",
         "POSTFIX_MILTER_TARGET": "unix:/run/mail/milter/milter.sock" if unix else "inet:peers:9001",
         "POSTFIX_SASL_TARGET": "unix:/run/mail/sasl/auth.sock" if unix else "inet:dovecot:3659",
@@ -163,6 +203,8 @@ def run_args(env, mounts=None, caps=None, dns=DNS_ADDR, extra=(), etc=None):
         "/run/mail/sasl": f"{HOST}/run/sasl:ro",
         "/run/mail/milter": f"{HOST}/run/milter:ro",
         "/run/mail/policy": f"{HOST}/run/policy:ro",
+        "/run/mail/mysql": f"{HOST}/run/mysql:ro",
+        "/run/mail/sqlite": f"{HOST}/run/sqlite:ro",
     }
     default_mounts.update(mounts or {})
     for inside, outside in default_mounts.items():
@@ -342,10 +384,6 @@ def received(recipient, seconds=30):
     return wait_for(lambda: any("RECEIVED" in line and f"<{recipient}>" in line for line in peer_log().splitlines()), seconds)
 
 
-def psql(statement):
-    compose("exec", "-T", "-e", "PGPASSWORD=test-superuser-password", "postgres", "psql", "-q", "-U", "postgres", "-d", "mail", "-v", "ON_ERROR_STOP=1", "-c", statement)
-
-
 def queue_listing():
     args = ["docker", "run", "--rm", "--network", "none", "--volumes-from", POSTFIX, "-v", f"{OVERRIDE}:/o:ro",
             TOOLS_IMAGE, "sh", "-c", "postqueue -c /etc/postfix -j 2>/dev/null || find /var/spool/postfix/deferred /var/spool/postfix/active /var/spool/postfix/incoming -type f -exec basename {} \\;"]
@@ -465,7 +503,8 @@ def t06(transport):
     """Unknown, disabled and hostile recipients."""
     restart_stack(transport)
     cases = [(ANN, "250"), ("ANN@Example.TEST", "250"), ("nobody@example.test", "550"), ("gone@example.test", "550"),
-             ("x@off.test", "554"), ("dead@other.test", "550"), ("x'OR'1'='1@example.test", "550")]
+             ("x@off.test", "554"), ("dead@other.test", "550"), ("x'OR'1'='1@example.test", "550"),
+             ("josé@example.test", "550"), ('"ann "@example.test', "550"), ("jose@example.test", "250")]
     d = internet(f"from={OUTSIDE}", "to=" + ",".join(c[0] for c in cases))
     codes = d.codes("RCPT")
     for (recipient, want), got in zip(cases, codes):
@@ -518,21 +557,21 @@ def t08(transport):
     def code(address):
         return internet(f"from={OUTSIDE}", f"to={address}", show=False).code("RCPT")
 
-    psql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('example.test', 'new')")
+    sql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('example.test', 'new')")
     expect(code("new@example.test") == "250", "added mailbox accepted")
-    psql("UPDATE mail.mailboxes SET active = false WHERE local_part = 'new'")
+    sql("UPDATE mail.mailboxes SET active = false WHERE local_part = 'new'")
     expect(code("new@example.test") == "550", "disabled mailbox refused")
-    psql("INSERT INTO mail.aliases SELECT 'example.test', 'sales', id FROM mail.mailboxes WHERE local_part = 'ann'")
+    sql("INSERT INTO mail.aliases (domain, local_part, mailbox_id) SELECT 'example.test', 'sales', id FROM mail.mailboxes WHERE local_part = 'ann'")
     expect(code("sales@example.test") == "250", "added alias accepted")
-    psql("DELETE FROM mail.aliases WHERE local_part = 'sales'")
+    sql("DELETE FROM mail.aliases WHERE local_part = 'sales'")
     expect(code("sales@example.test") == "550", "removed alias refused")
     expect(len(smtpd_pids()) == 1, f"all of it seen by one smtpd process {smtpd_pids()}")
     before_submit = len(logs())
-    psql("DELETE FROM mail.mailboxes WHERE local_part = 'new'")
-    psql("INSERT INTO mail.sender_grants SELECT 'example.test', 'sales', id FROM mail.mailboxes WHERE local_part = 'ann'")
+    sql("DELETE FROM mail.mailboxes WHERE local_part = 'new'")
+    sql("INSERT INTO mail.sender_grants SELECT 'example.test', 'sales', id FROM mail.mailboxes WHERE local_part = 'ann'")
     d = submit(587, ANN, "from=sales@example.test", f"to={BOB}")
     expect(d.code("RCPT") == "250", "added grant accepted")
-    psql("DELETE FROM mail.sender_grants WHERE local_part = 'sales'")
+    sql("DELETE FROM mail.sender_grants WHERE local_part = 'sales'")
     d = submit(587, ANN, "from=sales@example.test", f"to={BOB}")
     expect(d.code("RCPT") == "553", "removed grant refused")
     pids = set(re.findall(r"postfix/submission/smtpd\[(\d+)\]: connect from", logs()[before_submit:]))
@@ -542,17 +581,17 @@ def t08(transport):
 def t09(transport):
     """A new domain that was refused before needs a SIGHUP."""
     restart_stack(transport)
-    psql("INSERT INTO mail.domains VALUES ('fresh.test', true)")
-    psql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('fresh.test', 'new')")
+    sql("INSERT INTO mail.domains VALUES ('fresh.test', true)")
+    sql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('fresh.test', 'new')")
     d = internet(f"from={OUTSIDE}", "to=new@fresh.test")
     expect(d.code("RCPT") == "250", "a domain never refused before works at once")
-    psql("DELETE FROM mail.mailboxes WHERE domain = 'fresh.test'")
-    psql("DELETE FROM mail.domains WHERE name = 'fresh.test'")
+    sql("DELETE FROM mail.mailboxes WHERE domain = 'fresh.test'")
+    sql("DELETE FROM mail.domains WHERE name = 'fresh.test'")
     address = "new@added.test"
     d = internet(f"from={OUTSIDE}", f"to={address}")
     expect(d.code("RCPT") == "554", "unknown domain refused")
-    psql("INSERT INTO mail.domains VALUES ('added.test', true)")
-    psql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('added.test', 'new')")
+    sql("INSERT INTO mail.domains VALUES ('added.test', true)")
+    sql("INSERT INTO mail.mailboxes (domain, local_part) VALUES ('added.test', 'new')")
     before = sh("docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", POSTFIX).stdout
     sh("docker", "kill", "-s", "HUP", POSTFIX)
     time.sleep(2)
@@ -560,25 +599,25 @@ def t09(transport):
     expect(d.code("RCPT") == "250", "accepted after SIGHUP")
     after = sh("docker", "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", POSTFIX).stdout
     expect(before == after, "same container, not restarted")
-    psql("DELETE FROM mail.mailboxes WHERE domain = 'added.test'")
-    psql("DELETE FROM mail.domains WHERE name = 'added.test'")
+    sql("DELETE FROM mail.mailboxes WHERE domain = 'added.test'")
+    sql("DELETE FROM mail.domains WHERE name = 'added.test'")
 
 
-def t10(transport):
-    """Each peer stopped in turn: defer, never lose, deliver later."""
+def try_all(transport):
+    return {
+        "25": internet(f"from={OUTSIDE}", f"to={ANN}", f"body=t10-{transport}"),
+        "2525": service_tcp("from=noreply@example.test", f"to={BOB}", "body=t10-service"),
+        "socket": services_socket("from=noreply@example.test", f"to={BOB}", "body=t10-socket"),
+    }
+
+
+def t10a(transport):
+    """The database stopped and started again: defer, never lose."""
     restart_stack(transport)
-
-    def try_all():
-        return {
-            "25": internet(f"from={OUTSIDE}", f"to={ANN}", f"body=t10-{transport}"),
-            "2525": service_tcp("from=noreply@example.test", f"to={BOB}", "body=t10-service"),
-            "socket": services_socket("from=noreply@example.test", f"to={BOB}", "body=t10-socket"),
-        }
-
-    compose("stop", "postgres")
-    d = try_all()
+    compose("stop", database().service)
+    d = try_all(transport)
     expect(d["25"].code("RCPT") == "451" and d["2525"].code("RCPT") == "451", "database down: 451 on 25 and 2525")
-    compose("start", "postgres")
+    compose("start", database().service)
     # Postfix waits up to 60 s before it connects again (dict_pgsql.c). Each
     # probe uses a new sender, because smtpd also remembers a failed address
     # resolution per sender and recipient (smtpd_resolve.c).
@@ -593,7 +632,7 @@ def t10(transport):
     expect(back, "recipients accepted again within 90 s of the database returning")
     if not back:
         say(f"    probes: {len(seen)}, last: {seen[-2:]}")
-        say("\n".join(line[:250] for line in logs().splitlines() if "pgsql" in line or "warning" in line)[-2000:])
+        say("\n".join(line[:250] for line in logs().splitlines() if database().type in line or "warning" in line)[-2000:])
 
     # The pair that was refused during the outage works again after a reload.
     sh("docker", "kill", "-s", "HUP", POSTFIX)
@@ -601,10 +640,15 @@ def t10(transport):
     d = internet(f"from={OUTSIDE}", f"to={ANN}", show=False)
     expect(d.code("RCPT") == "250", "a pair refused during the outage is accepted after SIGHUP")
 
+
+def t10(transport):
+    """Each peer stopped in turn: defer, never lose, deliver later."""
+    restart_stack(transport)
+
     closed = {"tcp": "inet:peers:9999", "unix": "unix:/run/mail/milter/absent.sock"}[transport]
     for peer in ("POSTFIX_MILTER_TARGET", "POSTFIX_POLICY_TARGET"):
         restart_stack(transport, env={peer: closed})
-        every = dict(try_all())
+        every = dict(try_all(transport))
         every["587"] = submit(587, ANN, f"from={ANN}", f"to={BOB}", "body=t10-587")
         every["465"] = submit(465, ANN, f"from={ANN}", f"to={BOB}", "body=t10-465")
         every["submission socket"] = submission_socket(f"auth=plain:{ANN}:{LOGIN_PASSWORD}", f"from={ANN}", f"to={BOB}", "body=t10-sub")
@@ -662,7 +706,7 @@ def t11(transport):
 def t12(transport):
     """Sockets come back after a restart of either side."""
     restart_stack(transport)
-    for service in ("postgres", "dovecot", "peers"):
+    for service in (database().service, "dovecot", "peers"):
         compose("restart", service)
     time.sleep(8)
     restart_postfix()
@@ -904,6 +948,16 @@ def t19(_):
     refused("missing variable", 10, env={"POSTFIX_HOSTNAME": None})
     refused("submission socket without login server", 10, env={"POSTFIX_SUBMISSION": "off", "POSTFIX_SASL_TARGET": None})
     refused("password in the database URI", 11, env={"POSTFIX_DB_URI": "postgresql://postfix_ro:pw-in-uri@postgres/mail"})
+    refused("password in a MySQL URI", 11, env={"POSTFIX_DB_URI": "mysql://postfix_ro:pw-in-uri@mysql/mail"})
+    as_root("mv /work/secrets/mysql-password /work/mysql-password.aside")
+    try:
+        refused("MySQL password file missing", 14, env={"POSTFIX_DB_URI": "mysql://postfix_ro@mysql/mail"})
+    finally:
+        as_root("mv /work/mysql-password.aside /work/secrets/mysql-password")
+    (WORK / "disk-etc").mkdir(exist_ok=True)
+    start_postfix(base_env("tcp"), etc=WORK / "disk-etc")
+    expect(running(), "control: with PostgreSQL /etc/postfix need not be a tmpfs")
+    as_root("rm -rf /work/disk-etc")
     refused("address range as client", 11, env={"POSTFIX_SERVICE_CLIENTS": "10.231.62.0/24"})
     refused("misspelt parameter", 12, main="smtpd_tmeout = 30s\n")
     refused("bad value only smtpd reads", 12, main="smtpd_timeout = abc\n")
@@ -1144,7 +1198,8 @@ def t23(transport):
     restart_stack(transport)
     d = internet(f"from={OUTSIDE}", "to=postmaster", "body=t23")
     expect(d.queued() and delivered(ANN, "t23"), "delivered to POSTFIX_POSTMASTER")
-    restart_stack(transport, main="virtual_alias_maps = proxy:pgsql:/etc/postfix/pgsql-aliases.cf\n")
+    kind = database().type
+    restart_stack(transport, main=f"virtual_alias_maps = proxy:{kind}:/etc/postfix/{kind}-aliases.cf\n")
     d = internet(f"from={OUTSIDE}", "to=postmaster", "body=t23-lost")
     expect(not delivered(ANN, "t23-lost", 8), "control: without the alias it is never delivered")
     as_root("rm -rf /work/host/queue/deferred/* /work/host/queue/defer/*")
@@ -1226,9 +1281,9 @@ def t25(_):
     done = sh("docker", "run", "--rm", "--network", "none", "--entrypoint", "/bin/sh", IMAGE, "-c", "true", check=False)
     expect(done.returncode != 0 and "no such file" in done.stderr.lower(), "/bin/sh: no such file")
     expect("bin/sh" in inventory(shell_image()), "control: with busybox added the list differs")
-    sh("docker", "build", "-q", "-t", "nxmail-postfix:extra", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nFROM {IMAGE}\nCOPY --from=b /bin/busybox /usr/lib/added.so\n")
-    expect("usr/lib/added.so" in inventory("nxmail-postfix:extra"), "control: a program named like a library shows up")
-    sh("docker", "rmi", "nxmail-postfix:extra")
+    sh("docker", "build", "-q", "-t", "postfix-image:extra", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nFROM {IMAGE}\nCOPY --from=b /bin/busybox /usr/lib/added.so\n")
+    expect("usr/lib/added.so" in inventory("postfix-image:extra"), "control: a program named like a library shows up")
+    sh("docker", "rmi", "postfix-image:extra")
     remove_postfix()  # it may still run from the image
     sh("docker", "rmi", SHELL_IMAGE)
 
@@ -1267,12 +1322,12 @@ def t26(_):
     expect(blocking_findings([{"RuleID": "key", "Severity": "HIGH"}]) == ["key"], "control: a high secret blocks")
     expect(packages.get("alpine", 0) > 0, "Alpine packages detected")
     expect(packages.get("gobinary", 0) > 0, "the Go program detected")
-    sh("docker", "build", "-q", "-t", "nxmail-postfix:nodb", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nRUN mkdir /empty && : > /empty/installed\nFROM {IMAGE}\nCOPY --from=b /empty/installed /lib/apk/db/installed\n")
-    scan = sh(*base, "--network", "none", TRIVY, "image", "--skip-db-update", "--list-all-pkgs", "--format", "json", "--quiet", "nxmail-postfix:nodb")
+    sh("docker", "build", "-q", "-t", "postfix-image:nodb", "-", stdin=f"FROM {BUSYBOX_FROM} AS b\nRUN mkdir /empty && : > /empty/installed\nFROM {IMAGE}\nCOPY --from=b /empty/installed /lib/apk/db/installed\n")
+    scan = sh(*base, "--network", "none", TRIVY, "image", "--skip-db-update", "--list-all-pkgs", "--format", "json", "--quiet", "postfix-image:nodb")
     report = json.loads(scan.stdout)
     control = {r.get("Type"): len(r.get("Packages", [])) for r in report.get("Results", [])}
     expect(control.get("alpine", 0) == 0 and control.get("gobinary", 0) > 0, f"control: without the package database {control}")
-    sh("docker", "rmi", "nxmail-postfix:nodb")
+    sh("docker", "rmi", "postfix-image:nodb")
 
 
 def t28(_):
@@ -1334,8 +1389,194 @@ def t29(transport):
     as_root("rm -rf /work/host/queue/deferred/* /work/host/queue/defer/*")
 
 
-BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10, t11, t12]
-ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29]
+def codes_for(recipient, seconds=60):
+    """The reply to one recipient from outside, or none, within the given time."""
+    before = time.time()
+    d = internet(f"from={OUTSIDE}", f"to={recipient}", show=False)
+    return d.code("RCPT"), time.time() - before <= seconds
+
+
+def unanswered(dialogue):
+    """The client got as far as MAIL FROM and then waited in vain, at that command or a later one."""
+    return "C: MAIL FROM" in dialogue.text and "ERROR: TimeoutError" in dialogue.text and dialogue.code("RCPT") == "none"
+
+
+def loose_lookup(name, query, option_file=True):
+    """A lookup file for an override, over the socket."""
+    lines = ["hosts = unix:/run/mail/mysql/mysql.sock", "user = postfix_ro", f"password = {MYSQL_RO_PASSWORD}",
+             "dbname = mail", "tls_verify_cert = no"] + (["option_file = /etc/postfix/mysql-client.cnf"] if option_file else [])
+    (OVERRIDE / name).write_text("\n".join(lines + [f"query = {query}"]) + "\n")
+    return f"proxy:mysql:/override/{name}"
+
+
+def t30(_):
+    """MySQL: the server certificate, a dead server, the password, the tmpfs."""
+    service = database().service
+
+    def uri(host, ca):
+        return {"POSTFIX_DB_URI": f"mysql://postfix_ro@{host}:3306/mail?ssl-ca=/run/secrets/{ca}"}
+
+    def answer(env, word, message):
+        restart_stack("tcp", env=env)
+        code, _ = codes_for(ANN)
+        found = [line for line in logs().splitlines() if word in line]
+        expect(code == "451" and found, f"{message}: {code}, {(found or ['no ' + word])[0][-150:]}")
+
+    restart_stack("tcp")
+    expect(codes_for(ANN)[0] == "250", "over TCP with the right CA")
+    answer(uri(service, "other-ca.crt"), "self-signed certificate", "another CA")
+    answer(uri(f"db-alias-{service}", f"{service}-ca.crt"), "Hostname verification failed", "a name that is not in the certificate")
+
+    def recreate():
+        """Starts the server anew. A leftover socket lock file would keep it from starting."""
+        compose("stop", "-t", "60", service)
+        as_root("rm -f /work/host/run/mysql/mysql.sock*")
+        done = compose("up", "-d", "--wait", service, check=False)
+        if done.returncode != 0:
+            say(compose("logs", "--no-log-prefix", "--tail", "30", service, check=False).stdout[-2500:])
+            raise RuntimeError(f"{service} did not start again")
+
+    # A running server cannot switch TLS off on MariaDB: recreate it without.
+    os.environ["NXT_SERVER_ARG"] = {"mysql": "--tls-version=", "mariadb": "--skip-ssl"}[service]
+    try:
+        recreate()
+        answer(uri(service, f"{service}-ca.crt"), "SSL is required", "a server without TLS")
+        restart_stack("unix")
+        expect(codes_for(ANN)[0] == "250", "over the UNIX socket no TLS is needed")
+    finally:
+        del os.environ["NXT_SERVER_ARG"]
+        recreate()
+
+    restart_stack("tcp")
+    compose("pause", service)
+    try:
+        code, in_time = codes_for(ANN)
+        expect(code == "451" and in_time, f"a server that does not answer: {code} within 60 s")
+    finally:
+        compose("unpause", service)
+
+    set_override()
+    sh("docker", "rm", "-f", POSTFIX, check=False)
+    done = sh("docker", "run", "--rm", "--network", NET_INT, *run_args(base_env("tcp")), IMAGE, "check", check=False)
+    text = done.stdout + done.stderr
+    expect(done.returncode == 0 and MASKED in text and MYSQL_RO_PASSWORD not in text, "check masks the password")
+
+    disk = WORK / "disk"
+    disk.mkdir(exist_ok=True)
+    for inside_dir, command in (("/etc/postfix", ()), ("/etc/postfix", ("check",)), ("/etc/postfix/check", ("check",)),
+                                ("/etc/postfix/check/preflight", ("check",)), ("/etc/postfix/baseline", ())):
+        where = {"etc": disk} if inside_dir == "/etc/postfix" else {"mounts": {inside_dir: str(disk)}}
+        got = exit_of(base_env("tcp"), command=command, **where)
+        written = as_root("find /work/disk -type f").stdout.split()
+        expect(got == 15 and not written, f"{inside_dir} on disk, {command or 'start'}: exit {got}, {len(written)} files written")
+    as_root("rm -rf /work/disk")
+
+    exact = "SELECT 1 FROM mailboxes WHERE domain = '%d' AND local_part = '%u' AND active"
+    restart_stack("tcp", main=f"virtual_mailbox_maps = {loose_lookup('loose.cf', exact)}\n")
+    expect(codes_for("josé@example.test")[0] == "250", "control: without the exact comparison josé is jose")
+    if service == "mariadb":
+        expect(codes_for('"ann "@example.test')[0] == "250", "control: and MariaDB ignores a trailing space")
+
+    plain = loose_lookup("no-timeout.cf", "SELECT 1 FROM domains WHERE name = '%s' AND active", option_file=False)
+    restart_stack("tcp", main=f"virtual_mailbox_domains = {plain}\n")
+    compose("pause", service)
+    try:
+        d = internet(f"from={OUTSIDE}", f"to={ANN}", f"timeout={NO_ANSWER}")
+        expect(unanswered(d), f"control: without the connect time limit no answer within {NO_ANSWER} s ({d.code('RCPT')})")
+    finally:
+        compose("unpause", service)
+    set_override()
+
+
+def in_sqlite(script, detach=False):
+    """Runs Python in the sqlite service, with the directory of the databases as D."""
+    compose("exec", "-T", *(["-d"] if detach else []), database().service, "python3", "-I", "-c",
+            f"import os, sqlite3, time\nos.umask(0o027)\nD = '{SQLITE_DIR}/'\n{script}")
+
+
+def t31(transport):
+    """SQLite: writes during lookups, journal modes, a replaced file, unusable files."""
+    def use(name):
+        return {"POSTFIX_DB_URI": f"sqlite:///run/mail/sqlite/{name}"}
+
+    def make(name, mode):
+        in_sqlite(f"for f in (D + '{name}', D + '{name}-wal', D + '{name}-shm'):\n"
+                  "    if os.path.exists(f): os.remove(f)\n"
+                  f"s = sqlite3.connect(':memory:', isolation_level=None)\ns.execute('ATTACH ? AS mail', (D + '{name}',))\n"
+                  f"s.execute('PRAGMA mail.journal_mode = {mode}')\ns.executescript(open('/sqlite/00-schema.sql').read())\ns.close()")
+
+    restart_stack(transport)
+    in_sqlite("s = sqlite3.connect(D + 'mail.db', timeout=30)\nwith s:\n    s.execute('CREATE TABLE IF NOT EXISTS tick (n INTEGER)')\n"
+              "    s.execute('DELETE FROM tick')\n    s.execute('INSERT INTO tick VALUES (0)')")
+
+    def commits():
+        done = compose("exec", "-T", database().service, "python3", "-I", "-c",
+                       f"import sqlite3; print(sqlite3.connect('{SQLITE_DIR}/mail.db').execute('SELECT n FROM tick').fetchone()[0])")
+        return int(done.stdout)
+
+    in_sqlite("s = sqlite3.connect(D + 'mail.db', timeout=30)\nend = time.time() + 30\n"
+              "while time.time() < end:\n    with s: s.execute('UPDATE tick SET n = n + 1')", detach=True)
+    time.sleep(1)
+    before = commits()
+    codes = internet(f"from={OUTSIDE}", "to=" + ",".join([ANN] * 50), show=False).codes("RCPT")
+    written = commits() - before
+    expect(codes == ["250"] * 50 and "is locked" not in logs() and written > 0,
+           f"WAL: {codes.count('250')} of 50 recipients accepted during {written} commits")
+    time.sleep(30)
+
+    make("journal.db", "DELETE")
+    restart_stack(transport, env=use("journal.db"))
+    expect(any("not in WAL mode" in w for w in warnings_in_log()), "rollback journal: starts, with the warning")
+    in_sqlite("s = sqlite3.connect(D + 'journal.db', isolation_level=None)\ns.execute('BEGIN EXCLUSIVE')\ntime.sleep(40)", detach=True)
+    time.sleep(1)
+    code, _ = codes_for(ANN)
+    expect(code != "250" and "is locked" in logs(), f"control: a rollback journal and a write lock, {code}")
+    time.sleep(40)  # until the lock is gone
+
+    make("new.db", "DELETE")
+    in_sqlite("s = sqlite3.connect(D + 'new.db')\nwith s: s.execute(\"INSERT INTO mailboxes (domain, local_part) VALUES ('example.test', 'moved')\")")
+    restart_stack(transport, env=use("journal.db"))
+    expect(codes_for("moved@example.test")[0] == "550", "published file: the old answer")
+    in_sqlite("os.rename(D + 'new.db', D + 'journal.db')")
+    sh("docker", "kill", "-s", "HUP", POSTFIX)
+    time.sleep(2)
+    expect(codes_for("moved@example.test")[0] == "250", "after rename and SIGHUP the new one")
+
+    make("wal.db", "WAL")
+    restart_stack(transport, env=use("wal.db"))
+    expect(any("-shm is not there" in w for w in warnings_in_log()), "WAL without a writer: starts, with the warning")
+    d = internet(f"from={OUTSIDE}", f"to={ANN}")
+    expect(unanswered(d) or d.code("RCPT") == "451",
+           f"while no program has it open the recipient is neither accepted nor refused ({d.code('RCPT')})")
+    in_sqlite("s = sqlite3.connect(D + 'wal.db')\ns.execute('SELECT count(*) FROM domains').fetchone()\ntime.sleep(300)", detach=True)
+    opened = time.time()
+    wait_for(lambda: codes_for(ANN)[0] == "250", 90)
+    took = time.time() - opened
+    expect(took <= 90, f"accepted within 90 s once a program has the database open ({took:.0f} s)")
+
+    in_sqlite("open(D + 'text.db', 'w').write('not a database, only some text')\n"
+              "open(D + 'closed.db', 'wb').write(open(D + 'mail.db', 'rb').read())\nos.chmod(D + 'closed.db', 0o600)")
+    for name, what in (("none.db", "a missing file"), ("text.db", "a text file"), ("closed.db", "a file of mode 0600")):
+        refused(f"SQLite: {what}", 14, env=use(name))
+
+
+ACCOUNT_TESTS = [t01, t06, t07, t08, t09, t10a, t12, t23]
+ONLY_FOR = {t30: ("mysql", "mariadb"), t31: ("sqlite",)}
+BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10a, t10, t11, t12]
+ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31]
+
+
+def plan_for(name):
+    """The tests of one database with their transports."""
+    def runs(test):
+        if name not in ONLY_FOR.get(test, (name,)):
+            return False
+        if name == "postgresql":
+            return True
+        return test in ONLY_FOR or (test in ACCOUNT_TESTS and not (test is t10a and name == "sqlite"))
+    transports = ("tcp", "unix") if DATABASES[name].unix else ("tcp",)
+    return ([(t, transport) for transport in transports for t in BOTH_TRANSPORTS if runs(t)]
+            + [(t, "tcp") for t in ONCE if runs(t)])
 
 
 def image_id(name):
@@ -1353,16 +1594,19 @@ def setup():
     for d in (HOST, OVERRIDE, SECRETS / "tls", CERTS):
         d.mkdir(parents=True, exist_ok=True)
     sh("docker", "run", "--rm", "--network", "none", "-v", f"{HOST}:/base", "-v", f"{IMAGE_DIR}/prepare-host.sh:/p.sh:ro",
-       TOOLS_IMAGE, "sh", "/p.sh", "/base")
+       TOOLS_IMAGE, "env", "SQLITE_UID=1500", "sh", "/p.sh", "/base")
     make_certificate(SECRETS / "tls" / "chain.pem", "mx.example.test")
     relay_ca = make_certificate(CERTS / "relay.pem", "peers")
     other_ca = make_certificate(CERTS / "other.pem", "peers")
     shutil.copy(relay_ca, SECRETS / "relay-ca.crt")
     shutil.copy(other_ca, SECRETS / "other-ca.crt")
     (SECRETS / "pgpass").write_text(f"*:*:mail:postfix_ro:{DB_PASSWORD}\n")
+    (SECRETS / "mysql-password").write_text(MYSQL_RO_PASSWORD + "\n")
     os.chmod(CERTS / "relay.pem", 0o644)
     shutil.copy(make_certificate(CERTS / "mysql.pem", "mysql"), SECRETS / "mysql-ca.crt")
     os.chmod(CERTS / "mysql.pem", 0o644)
+    shutil.copy(make_certificate(CERTS / "mariadb.pem", "mariadb"), SECRETS / "mariadb-ca.crt")
+    os.chmod(CERTS / "mariadb.pem", 0o644)
     (SECRETS / "mysql.cf").write_text("tls_CAfile = /run/secrets/mysql-ca.crt\n"
                                       f"hosts = mysql\nuser = postfix\npassword = {MYSQL_PASSWORD}\ndbname = mail\n"
                                       "query = SELECT action FROM access WHERE address = '%s'\n")
@@ -1370,9 +1614,12 @@ def setup():
                                      f"bind_dn = cn=admin,dc=example,dc=test\nbind_pw = {LDAP_PASSWORD}\n"
                                      "query_filter = (mail=%s)\nresult_attribute = description\n")
     as_root("chmod 600 /work/secrets/mysql.cf /work/secrets/ldap.cf")
-    as_root("chown -R 10025 /work/secrets && chmod 600 /work/secrets/pgpass /work/secrets/tls/chain.pem && chmod 755 /work/secrets /work/secrets/tls && chmod 644 /work/secrets/*.crt")
+    as_root("chown -R 10025 /work/secrets && chmod 600 /work/secrets/pgpass /work/secrets/mysql-password /work/secrets/tls/chain.pem && chmod 755 /work/secrets /work/secrets/tls && chmod 644 /work/secrets/*.crt")
     set_override()
-    compose("up", "-d", "--wait")
+    services = ["dovecot", "peers", "dns", "dns-public", database().service]
+    if DATABASE == "postgresql":
+        services += ["mysql", "ldap"]  # lookup tables of t28
+    compose("up", "-d", "--wait", *services)
     time.sleep(10)
 
 
@@ -1387,7 +1634,7 @@ def teardown():
 def check_secrets_not_printed():
     say("== no secrets in output or logs")
     text = "\n".join(TRANSCRIPT) + compose("logs", "--no-log-prefix", check=False).stdout
-    for secret in (LOGIN_PASSWORD, DB_PASSWORD, RELAY_PASSWORD, MYSQL_PASSWORD, LDAP_PASSWORD, TOKEN, MARKER):
+    for secret in (LOGIN_PASSWORD, DB_PASSWORD, RELAY_PASSWORD, MYSQL_PASSWORD, MYSQL_RO_PASSWORD, LDAP_PASSWORD, TOKEN, MARKER):
         lines = [line for line in text.splitlines() if secret in line]
         expect(not lines, f"secret not printed ({len(lines)} lines)")
 
@@ -1395,21 +1642,33 @@ def check_secrets_not_printed():
 def main():
     wanted = sys.argv[1:]
     os.environ["NXT_WORK"] = str(WORK)
+    if DATABASE not in DATABASES:
+        say(f"NXT_DATABASE={DATABASE}: known are {', '.join(DATABASES)}")
+        return 1
+    plan = plan_for(DATABASE)
+    missing = sorted(set(wanted) - {test.__name__ for test, _ in plan})
+    if missing:
+        say(f"not run for {DATABASE}: {', '.join(missing)}")
+        return 1
+    started, spent = time.time(), {}
     setup()
     try:
-        plan = [(t, transport) for transport in ("tcp", "unix") for t in BOTH_TRANSPORTS] + [(t, "tcp") for t in ONCE]
         for test, transport in plan:
             if wanted and test.__name__ not in wanted:
                 continue
-            say(f"\n== {test.__name__} [{transport}] {test.__doc__.strip().splitlines()[0]}")
+            begun = time.time()
+            say(f"\n== {test.__name__} [{transport}] {test.__doc__.strip().splitlines()[0]} (+{begun - started:.0f} s)")
             try:
                 test(transport)
             except Exception as error:  # a broken test must not hide the others
                 expect(False, f"{test.__name__} [{transport}] raised {type(error).__name__}: {str(error)[-1500:]}")
+            spent[test.__name__] = spent.get(test.__name__, 0) + time.time() - begun
         check_secrets_not_printed()
     finally:
         if not os.environ.get("KEEP"):
             teardown()
+    say("\nseconds per test: " + " ".join(f"{name}={seconds:.0f}" for name, seconds in spent.items()))
+    say(f"{DATABASE}: {time.time() - started:.0f} s")
     say(f"\n{len(FAILURES)} failed check(s)")
     for failure in FAILURES:
         say(f"  - {failure[:300]}")

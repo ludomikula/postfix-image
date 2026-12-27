@@ -11,7 +11,7 @@ Read `README.md` for behaviour (variables, listeners, mounts, exit codes, overri
 Go is run in a container, not on the host.
 
 ```sh
-docker pull alpine:latest && docker build --no-cache-filter builder -t nxmail-postfix:dev .    # gofmt check, go vet, unit tests, image
+docker pull alpine:latest && docker build --no-cache-filter builder -t postfix-image:dev .    # gofmt check, go vet, unit tests, image
 
 python3 ci/test_release.py && python3 ci/test_scripts.py    # release tooling (on the host, needs jq)
 
@@ -29,6 +29,7 @@ docker run --rm --user $(id -u):$(id -g) -e HOME=/tmp -e CGO_ENABLED=0 -e GOTOOL
 
 tests/run.sh               # integration suite, about 48 minutes: run in the background
 tests/run.sh t08 t29       # selected tests
+NXT_DATABASE=mysql tests/run.sh   # account tests on another database: mysql, mariadb, sqlite
 NXT_PREBUILT=1 tests/run.sh   # test the existing :test and :tools images
 KEEP=1 tests/run.sh t08    # leave the containers up
 
@@ -38,8 +39,8 @@ sudo ./prepare-host.sh /srv/mail    # host directories of a deployment
 Integration suite:
 
 - Watch the log for lines starting `  FAIL` and for `failed check`.
-- Test names are matched exactly (`t07` does not run `t07a`). A name that matches nothing runs no test and still reports 0 failed, so check that the `== tNN` header appears.
-- Only one run at a time: container names, the Compose project `nxtest`, subnets and `nxmail-postfix:*` tags are fixed.
+- Test names are matched exactly (`t07` does not run `t07a`). A name that does not run for the chosen database is an error.
+- Only one run at a time: container names, the Compose project `nxtest`, subnets and `postfix-image:*` tags are fixed.
 
 ## Architecture
 
@@ -53,7 +54,7 @@ Integration suite:
 
 `prepare()` in `main.go` is the single pipeline behind both `start` and `check`:
 
-1. `settings.go`: read and validate the `POSTFIX_*` environment.
+1. `settings.go` and `database.go`: read and validate the `POSTFIX_*` environment; the scheme of `POSTFIX_DB_URI` selects the database.
 2. `overrides.go`: parse `/override/main.cf` and `master.cf`.
 3. `render.go`: execute the embedded `config/*.tmpl`, once plain and once with overrides merged.
 4. `postfix.go`: read the *effective* configuration back with `postconf`; later checks use that, not the settings, so overrides are covered.
@@ -67,6 +68,7 @@ Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must n
 
 ### Changes that span files
 
+- New database: scheme and type in `database.go`, a `define` in `config/connection.tmpl`, five query files, `prepare-host.sh`, `DATABASES` in `tests/run.py`, a service in `tests/compose.yml`, the matrix in `release-image.yml`, README.
 - New variable: constant, `Settings` field, `allVariables()` and `loadSettings` in `settings.go`; `renderData` in `render.go` and the template; README table; unit and integration tests.
 - New socket or host directory: also `prepare-host.sh`, `layout` and its check in `checks.go`, group ids in the `Dockerfile` and `assemble.sh`.
 - A new executable or library in the image: also `EXECUTABLES` or `LIBRARIES` in `tests/run.py`, which test t25 compares with the image.
@@ -75,7 +77,7 @@ Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must n
 
 ### Tests (`tests/`)
 
-`run.py` builds the image, starts the peers from `compose.yml` on internal networks and drives Postfix with `client.py`. `peers/peers.py` stands in for the milter, policy service, token introspection and outside mail servers. `t01` to `t12` run over TCP and again over UNIX sockets (the `transport` argument). Controls remove one guard, mostly through an override, to prove a test can fail. New tests go into `BOTH_TRANSPORTS` or `ONCE`.
+`run.py` builds the image, starts the peers from `compose.yml` on internal networks and drives Postfix with `client.py`. `peers/peers.py` stands in for the milter, policy service, token introspection and outside mail servers. `t01` to `t12` run over TCP and again over UNIX sockets (the `transport` argument). Controls remove one guard, mostly through an override, to prove a test can fail. New tests go into `BOTH_TRANSPORTS` or `ONCE`; one that depends on accounts also into `ACCOUNT_TESTS`, so that it runs for every database.
 
 ## Constraints
 

@@ -1,2 +1,2 @@
-hosts = {{.S.DBURI}}
+{{template "pgsql" .}}
 query = SELECT 'OK' FROM mail.domains WHERE name = '%s' AND active

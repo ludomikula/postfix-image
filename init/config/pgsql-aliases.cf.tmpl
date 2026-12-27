@@ -1,2 +1,2 @@
-hosts = {{.S.DBURI}}
+{{template "pgsql" .}}
 query = SELECT m.local_part || '@' || m.domain FROM mail.aliases a JOIN mail.domains ad ON ad.name = a.domain JOIN mail.mailboxes m ON m.id = a.mailbox_id JOIN mail.domains md ON md.name = m.domain WHERE a.domain = '%d' AND a.local_part = '%u' AND a.active AND ad.active AND m.active AND md.active

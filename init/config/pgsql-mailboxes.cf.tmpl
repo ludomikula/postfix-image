@@ -1,2 +1,2 @@
-hosts = {{.S.DBURI}}
+{{template "pgsql" .}}
 query = SELECT 1 FROM mail.mailboxes m JOIN mail.domains d ON d.name = m.domain WHERE m.domain = '%d' AND m.local_part = '%u' AND m.active AND d.active

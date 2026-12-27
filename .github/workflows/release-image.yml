@@ -28,8 +28,8 @@ concurrency:
 
 env:
   IMAGE: ${{ inputs.image }}
-  TEST_IMAGE: nxmail-postfix:test
-  TOOLS_IMAGE: nxmail-postfix:tools
+  TEST_IMAGE: postfix-image:test
+  TOOLS_IMAGE: postfix-image:tools
   ARCHIVE: images.tar
 
 jobs:
@@ -103,6 +103,10 @@ jobs:
     needs: [check, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [postgresql, mysql, mariadb, sqlite]
     env:
       IMAGE_ID: ${{ needs.build.outputs.image_id }}
     steps:
@@ -119,6 +123,7 @@ jobs:
       - run: tests/run.sh
         env:
           NXT_PREBUILT: "1"
+          NXT_DATABASE: ${{ matrix.database }}
       - run: ci/same-image.sh "$TEST_IMAGE" "$IMAGE_ID"
 
   publish:

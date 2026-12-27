@@ -1,0 +1,2 @@
+{{template "sqlite" .}}
+query = SELECT 1 FROM mailboxes m JOIN domains d ON d.name = m.domain WHERE m.domain = '%d' AND m.local_part = '%u' AND m.active AND d.active

@@ -1,0 +1,14 @@
+{{define "pgsql"}}hosts = {{.S.DB.URI}}{{end}}
+{{- define "mysql"}}hosts = {{.S.DB.Host}}
+user = {{.S.DB.User}}
+password = {{.S.DB.Password}}
+dbname = {{.S.DB.Name}}
+option_file = {{.ConfigDir}}/mysql-client.cnf
+{{- if .S.DB.CAFile}}
+tls_CAfile = {{.S.DB.CAFile}}
+tls_verify_cert = yes
+{{- else}}
+# "no" means no TLS at all. The UNIX socket does not leave the host.
+tls_verify_cert = no
+{{- end}}{{end}}
+{{- define "sqlite"}}dbpath = {{.S.DB.Path}}{{end}}

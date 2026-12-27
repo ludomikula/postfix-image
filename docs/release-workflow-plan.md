@@ -46,7 +46,7 @@ Only `publish`, `repair` and one step of `check` see the Docker Hub token. The t
 |---|---|
 | latest stable Alpine is 3.25.1; `alpine:latest`, `alpine:3.25.1` and the digest pinned now are the same image | [probe] `docker buildx imagetools inspect` |
 | it offers `postfix` 3.11.8-r0 and `libsasl` 2.1.28-r9, exactly the pinned versions | [probe] `apk policy` |
-| the unpinned Dockerfile gives the same image id as the current `nxmail-postfix:test` (`sha256:57c64b6a4cc6…`) | [probe] with `apk upgrade` too, so phase 1 changes nothing today |
+| the unpinned Dockerfile gives the same image id as the current `postfix-image:test` (`sha256:57c64b6a4cc6…`) | [probe] with `apk upgrade` too, so phase 1 changes nothing today |
 | the vulnerability scan of today's image has no finding at all | [probe] t26 on 2026-12-26; it can change any day without a change here |
 | Trivy does not report Alpine vulnerabilities that have no fixed package yet | [doc] [Trivy 0.77.0, Alpine](https://github.com/aquasecurity/trivy/blob/v0.77.0/docs/guide/coverage/os/alpine.md) |
 | `ludomikula/postfix` exists on Docker Hub, is public and has no tags | [probe] Hub API |

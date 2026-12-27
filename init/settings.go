@@ -3,7 +3,6 @@ package main
 import (
 	"net"
 	"net/netip"
-	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -68,7 +67,7 @@ const (
 type Settings struct {
 	Hostname         string
 	Postmaster       string
-	DBURI            string // as used in the lookup files, with passfile added
+	DB               Database // where the accounts are
 	LMTPTarget       string
 	MilterTarget     string
 	Submission       bool
@@ -95,6 +94,15 @@ type Settings struct {
 	RateRcpt         int
 	RateAuth         int
 	InetProtocols    []string
+}
+
+// relayCA is the CA file that has to be readable: the default bundle matters only
+// with a relay, and is then in use.
+func (s *Settings) relayCA() string {
+	if s.RelayCA == defaultCAFile && s.Relayhost == "" {
+		return ""
+	}
+	return s.RelayCA
 }
 
 // ServiceListener reports whether the trusted TCP listener on port 2525 is configured.
@@ -144,7 +152,7 @@ func loadSettings(lookup LookupEnv) (*Settings, error) {
 		return nil, fail(ExitInvalidValue, "%s: not a lower-case mail address", envPostmaster)
 	}
 	var err error
-	if s.DBURI, err = databaseURI(get(envDBURI)); err != nil {
+	if s.DB, err = parseDatabase(get(envDBURI)); err != nil {
 		return nil, err
 	}
 
@@ -307,42 +315,6 @@ func loadServiceGroup(s *Settings, get func(string) string) error {
 	}
 	s.ServiceNetwork = network
 	return nil
-}
-
-// databaseURI refuses a password in the URI, which Postfix would log, and adds
-// the password file and a connect timeout.
-func databaseURI(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	// The parse error is not shown: it can quote the whole URI.
-	if err != nil || (u.Scheme != "postgresql" && u.Scheme != "postgres") || strings.ContainsAny(raw, " \t{}#") {
-		return "", fail(ExitInvalidValue, "%s: not a postgresql:// URI", envDBURI)
-	}
-	if u.User == nil || u.User.Username() == "" {
-		return "", fail(ExitInvalidValue, "%s: must name the database user", envDBURI)
-	}
-	if _, has := u.User.Password(); has {
-		return "", fail(ExitInvalidValue, "%s: must not hold a password; use %s", envDBURI, databasePassfile)
-	}
-	q, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		return "", fail(ExitInvalidValue, "%s: bad query part", envDBURI)
-	}
-	for key := range q {
-		if k := strings.ToLower(key); k == "password" || k == "passfile" || k == "sslpassword" {
-			return "", fail(ExitInvalidValue, "%s: %s is not allowed in the URI", envDBURI, k)
-		}
-	}
-	if len(strings.Trim(u.Path, "/")) == 0 {
-		return "", fail(ExitInvalidValue, "%s: must name the database", envDBURI)
-	}
-	extra := "passfile=" + databasePassfile
-	if q.Get("connect_timeout") == "" {
-		extra += "&connect_timeout=" + databaseTimeout
-	}
-	if u.RawQuery == "" {
-		return raw + "?" + extra, nil
-	}
-	return raw + "&" + extra, nil
 }
 
 // validTarget accepts inet:host:port and unix:/absolute/path.

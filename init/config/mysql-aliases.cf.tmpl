@@ -1,0 +1,2 @@
+{{template "mysql" .}}
+query = SELECT CONCAT(m.local_part, '@', m.domain) FROM aliases a JOIN domains ad ON ad.name = a.domain JOIN mailboxes m ON m.id = a.mailbox_id JOIN domains md ON md.name = m.domain WHERE a.domain = '%d' AND CAST(a.domain AS BINARY) = CAST('%d' AS BINARY) AND a.local_part = '%u' AND CAST(a.local_part AS BINARY) = CAST('%u' AS BINARY) AND a.active AND ad.active AND m.active AND md.active AND CAST(ad.name AS BINARY) = CAST(a.domain AS BINARY) AND CAST(md.name AS BINARY) = CAST(m.domain AS BINARY)
