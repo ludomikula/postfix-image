@@ -27,3 +27,19 @@ jobs:
     secrets:
       DOCKER_LOGIN: ${{ secrets.DOCKER_LOGIN }}
       DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}
+
+  # Tells a monitor that the daily run went well. The monitor raises the alarm when this stops.
+  heartbeat:
+    needs: release
+    # Jobs inside the reusable workflow are skipped on a quiet day, which may skip this job without !cancelled().
+    # A run that is started again keeps its schedule, and would hide that no new one comes.
+    if: ${{ !cancelled() && needs.release.result == 'success' && github.event.schedule == '17 4 * * *' && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ci/heartbeat.sh
+        env:
+          HEARTBEAT_URL: ${{ secrets.HEARTBEAT_URL }}
