@@ -105,7 +105,26 @@ The release has the same name as the build tag.
 - GitHub switches scheduled workflows off after 60 days without repository
   activity, and no run fails then. Turn it on again with
   `gh workflow enable release.yml`. A week without changes makes no release, and
-  whether a release counts as such activity is not verified.
+  whether a release counts as such activity is not verified. With `HEARTBEAT_URL`
+  set, a monitor reports a schedule that stopped.
+
+To have that alarm, which is optional and only for whoever runs the workflow:
+
+1. Create a check at [healthchecks.io](https://healthchecks.io) with a "Simple"
+   schedule, a period of 1 day and a grace time of 1 day, and an alert that
+   reaches you. The grace time is long because GitHub can start a scheduled run
+   hours late.
+2. Run `gh secret set HEARTBEAT_URL` and paste the ping address of the check.
+3. After a daily run with nothing to do, look at it:
+
+   ```sh
+   gh run view <id> --json event,jobs --jq '.event, (.jobs[] | [.name, .conclusion] | @tsv)'
+   ```
+
+   It must show `schedule`, `release / check` and `heartbeat` as `success` and the
+   other jobs as `skipped`, and the check must show a ping of that time.
+4. Try the alarm once: set period and grace time to the shortest values, wait for
+   the alert, then set both back to 1 day.
 
 ## What is tested before a release
 

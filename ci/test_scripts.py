@@ -1,4 +1,4 @@
-"""Tests of same-image.sh, push.sh, repair.sh and served.sh with a stand-in for docker. Needs jq."""
+"""Tests of the shell scripts with stand-ins for docker and curl. Needs jq."""
 
 import os
 import subprocess
@@ -114,6 +114,61 @@ class Scripts(unittest.TestCase):
         for args, env in (((NEW, "latest"), {"REFUSE": "latest"}), ((NEW, "latest"), {"SERVE": FOREIGN}),
                           (("", "latest"), {}), ((NEW,), {})):
             self.assertNotEqual(self.script("repair.sh", REPOSITORY, *args, **env), 0)
+
+
+# Records its arguments, one on each line, and answers what the case asks for.
+CURL = r"""#!/bin/sh
+printf '%s\n' "$@" --call-- >> "$CALLS"
+echo "curl: about $HEARTBEAT_URL" >&2 # as the real one does for some addresses
+# ANSWER is the body and the status, as "OK 200": the body goes where --output says, the status to stdout.
+while [ $# -gt 0 ]; do
+  [ "$1" != --output ] || out=$2
+  shift
+done
+printf '%s' "${ANSWER% *}" > "$out"
+printf '%s' "${ANSWER##* }"
+exit "$CODE"
+"""
+ADDRESS = "https://monitor.example/secret-address"
+
+
+class Heartbeat(unittest.TestCase):
+    def ping(self, answer="OK 200", code=0, **env):
+        """Runs heartbeat.sh. Returns its exit code and the arguments of each call of curl."""
+        with tempfile.TemporaryDirectory() as folder:
+            curl, calls = Path(folder) / "curl", Path(folder) / "calls"
+            curl.write_text(CURL)
+            curl.chmod(0o755)
+            calls.touch()
+            clean = {k: v for k, v in os.environ.items() if k != "HEARTBEAT_URL"}
+            env = {**clean, "PATH": f"{folder}:{os.environ['PATH']}", "CALLS": str(calls), "ANSWER": answer, "CODE": str(code), **env}
+            done = subprocess.run([str(HERE / "heartbeat.sh")], env=env, capture_output=True, text=True)
+            print(f"  heartbeat.sh answer={answer!r} code={code} -> {done.returncode} {(done.stdout + done.stderr).strip()}")
+            self.assertNotIn("secret-address", done.stdout + done.stderr)
+            return done.returncode, [c.splitlines() for c in calls.read_text().split("--call--\n") if c]
+
+    def test_without_an_address_nothing_is_sent(self):
+        self.assertEqual(self.ping(), (0, []))
+        self.assertEqual(self.ping(HEARTBEAT_URL=""), (0, []))
+
+    def test_ping(self):
+        code, calls = self.ping(HEARTBEAT_URL=ADDRESS)
+        self.assertEqual((code, len(calls)), (0, 1))
+        self.assertEqual(calls[0][-1], ADDRESS)
+        self.assertEqual(calls[0][calls[0].index("--proto") + 1], "=https")
+        self.assertIn("--fail", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--write-out") + 1], "%{http_code}")
+        self.assertIn("--output", calls[0])
+        self.assertFalse([a for a in calls[0] if a.startswith(("--data", "-d", "-L", "--location"))])
+
+    def test_a_newline_after_ok_is_accepted(self):
+        self.assertEqual(self.ping("OK\n 200", HEARTBEAT_URL=ADDRESS)[0], 0)
+
+    def test_a_ping_that_did_not_count(self):
+        for answer in ("OK (not found) 200", "OK (rate limited) 200", "OK 302", "<html>OK</html> 200", " 200", ""):
+            self.assertEqual(self.ping(answer, HEARTBEAT_URL=ADDRESS)[0], 1)
+        for answer in ("", "OK 200"):
+            self.assertEqual(self.ping(answer, 22, HEARTBEAT_URL=ADDRESS)[0], 1)
 
 
 if __name__ == "__main__":
