@@ -48,7 +48,7 @@ Integration suite:
 
 ### Releases (`.github/workflows/`, `ci/`)
 
-`release.yml` (daily, weekly forced, manual) calls `release-image.yml`: check, build, test, then publish or repair. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images. The workflow runs both unit test files before anything else. A commit is published by the next weekly run, or at once with `force`.
+`release.yml` (daily, weekly forced, manual) calls `release-image.yml`: check, build, test, then publish or repair. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both unit test files before anything else. A commit is published by the next weekly run, or at once with `force`.
 
 ### `postfix-init` (`init/`)
 

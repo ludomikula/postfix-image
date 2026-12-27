@@ -1,4 +1,5 @@
 # Builds, tests and publishes the image when Alpine offers a newer Postfix package.
+# The release job needs a caller that grants `contents: write`.
 # It always uses this repository at the commit of this file, whoever calls it.
 name: Release image
 
@@ -81,12 +82,16 @@ jobs:
       - id: build
         name: Build, with the unit tests
         run: |
-          docker build --build-arg ALPINE_IMAGE="$ALPINE_IMAGE" -t "$TEST_IMAGE" .
+          docker build --build-arg ALPINE_IMAGE="$ALPINE_IMAGE" --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.revision=$REVISION" -t "$TEST_IMAGE" .
           docker build --build-arg ALPINE_IMAGE="$ALPINE_IMAGE" --target builder -t "$TOOLS_IMAGE" .
           id=$(docker image inspect -f '{{.Id}}' "$TEST_IMAGE")
           echo "image_id=$id" >> "$GITHUB_OUTPUT"
         env:
           ALPINE_IMAGE: ${{ needs.check.outputs.alpine_image }}
+          # Read back for the GitHub release, also after a repair by a later commit.
+          SOURCE: ${{ github.server_url }}/${{ job.workflow_repository }}
+          REVISION: ${{ job.workflow_sha }}
       - name: The image holds the version that was found
         run: python3 ci/release.py verify --image "$TEST_IMAGE" --version "$VERSION"
         env:
@@ -133,6 +138,9 @@ jobs:
     timeout-minutes: 20
     env:
       IMAGE_ID: ${{ needs.build.outputs.image_id }}
+    outputs:
+      version: ${{ needs.check.outputs.version }}
+      digest: ${{ steps.pushed.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -161,12 +169,28 @@ jobs:
           ci/push.sh "$TEST_IMAGE" "$IMAGE" $TAGS
         env:
           TAGS: ${{ steps.decide.outputs.tags }}
+      - id: pushed
+        name: The digest of the pushed image
+        run: |
+          # The tags are set by now, so a passing registry error must not lose the release.
+          for attempt in 1 2 3 4 5; do
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$VERSION") && break
+            [ "$attempt" != 5 ] || exit 1
+            sleep 15
+          done
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
 
   repair:
     needs: check
     if: needs.check.outputs.action == 'repair' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Empty unless this run set tags: then there is nothing to release.
+    outputs:
+      version: ${{ steps.decide.outputs.action == 'repair' && steps.alpine.outputs.version || '' }}
+      digest: ${{ steps.decide.outputs.action == 'repair' && steps.decide.outputs.digest || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,3 +218,28 @@ jobs:
         env:
           DIGEST: ${{ steps.decide.outputs.digest }}
           TAGS: ${{ steps.decide.outputs.tags }}
+
+  # A GitHub release for each pushed image, in the calling repository. Re-running it is safe.
+  release:
+    needs: [publish, repair]
+    # One of the two is always skipped, which would skip this job without !cancelled().
+    if: >-
+      ${{ !cancelled() && ((needs.publish.result == 'success' && needs.publish.outputs.digest != '') ||
+      (needs.repair.result == 'success' && needs.repair.outputs.digest != '')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - run: >-
+          python3 ci/release.py github-release --image "$IMAGE" --version "$VERSION" --digest "$DIGEST"
+          --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version || needs.repair.outputs.version }}
+          DIGEST: ${{ needs.publish.outputs.digest || needs.repair.outputs.digest }}

@@ -1,7 +1,8 @@
-"""Version check and tag decisions for the release workflow. Python standard library only."""
+"""Version check, tag decisions and GitHub releases for the release workflow. Python standard library only."""
 
 import argparse
 import base64
+import datetime
 import io
 import json
 import os
@@ -30,6 +31,11 @@ NONE, PUBLISH, REPAIR = "none", "publish", "repair"
 VERSION = re.compile(r"(\d+(?:\.\d+)+)-r(\d+)")
 STABLE_ALPINE = re.compile(r"\d+\.\d+\.\d+")
 PACKAGE_DB = "/lib/apk/db/installed"
+# A GitHub release and its git tag: the package version, the day, and a number from the second one of a day on.
+RELEASE_TAG = re.compile(r"(\d+(?:\.\d+)+-r\d+)-\d{8}(?:-\d+)?")
+HUB_PAGE = "https://hub.docker.com/r/{}/tags"
+# The build sets these: the URL of the repository and the commit it was built from.
+SOURCE_LABELS = ("org.opencontainers.image.source", "org.opencontainers.image.revision")
 
 
 class ReleaseError(Exception):
@@ -132,8 +138,8 @@ def alpine_version(image=ALPINE, execute=run):
     return reference, max(versions, key=parse), release
 
 
-def installed_versions(image, execute=run):
-    """The Postfix packages recorded in the runtime image."""
+def installed_packages(image, execute=run):
+    """The package records of the runtime image, each a dict of apk's one letter fields."""
     container = execute("docker", "create", image).decode().strip()
     try:
         archive = execute("docker", "cp", f"{container}:{PACKAGE_DB}", "-")
@@ -141,7 +147,12 @@ def installed_versions(image, execute=run):
         execute("docker", "rm", container)
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         text = tar.extractfile(tar.next()).read().decode()
-    records = [dict(line.split(":", 1) for line in r.splitlines() if ":" in line) for r in text.split("\n\n") if r.strip()]
+    return [dict(line.split(":", 1) for line in r.splitlines() if ":" in line) for r in text.split("\n\n") if r.strip()]
+
+
+def installed_versions(image, execute=run):
+    """The Postfix packages recorded in the runtime image."""
+    records = installed_packages(image, execute)
     return {r["P"]: r["V"] for r in records if r["P"] == PACKAGE or r["P"].startswith(PACKAGE + "-")}
 
 
@@ -176,6 +187,58 @@ def check_push(repository, login, token, get=fetch):
         raise ReleaseError(f"the login may not push to {repository}")
 
 
+def release_tag(version, day, taken):
+    """The first free tag for a release of this version on this day."""
+    base = f"{version}-{day:%Y%m%d}"
+    tag, number = base, 1
+    while tag in taken:
+        number += 1
+        tag = f"{base}-{number}"
+    return tag
+
+
+def release_notes(image, version, digest, source, packages):
+    rows = "".join(f"| `{p['P']}` | {p['V']} | {p.get('L', '')} |\n" for p in sorted(packages, key=lambda p: p["P"]))
+    return (f"Postfix {version}, linux/amd64.\n\n"
+            f"```sh\ndocker pull {image}@{digest}\n```\n\n"
+            f"Tags on [Docker Hub]({HUB_PAGE.format(image)}) move with later builds; the digest always names this image.\n\n"
+            + (f"Built from {source}.\n\n" if source else "") +
+            f"## Packages in the image\n\n| Package | Version | License |\n|---|---|---|\n{rows}")
+
+
+def github_release(repository, image, version, digest, commit, day, execute=run):
+    """Creates the release of a pushed image. Returns its tag, or None if that digest already has one."""
+    parse(version)
+    if not DIGEST.fullmatch(digest):
+        raise ReleaseError(f"unexpected image digest {digest!r}")
+
+    def lines(path, query):
+        return execute("gh", "api", "--paginate", f"repos/{repository}/{path}", "--jq", query).decode().splitlines()
+
+    try:
+        releases = [json.loads(line) for line in lines("releases", ".[] | [.tag_name, .body] | @json")]
+        published = dict(releases)
+    except (ValueError, TypeError) as error:
+        raise ReleaseError(f"unexpected list of releases from GitHub: {error!r}") from error
+    if any(f"{image}@{digest}" in (body or "") for body in published.values()):
+        return None
+    # A git tag without a release counts too: gh would reuse it and ignore the commit.
+    refs = lines(f"git/matching-refs/tags/{version}-", ".[].ref")
+    tag = release_tag(version, day, {*published, *(r.removeprefix("refs/tags/") for r in refs)})
+    others = [found[1] for found in map(RELEASE_TAG.fullmatch, published) if found]
+    latest = all(parse(other) <= parse(version) for other in others)
+    reference = f"{image}@{digest}"
+    execute("docker", "pull", "-q", reference)
+    # An image built before these labels existed has none; the template prints nothing for a missing one.
+    template = " ".join(f'{{{{index .Config.Labels "{label}"}}}}' for label in SOURCE_LABELS)
+    labels = execute("docker", "image", "inspect", "-f", template, reference).decode().split()
+    source = "{}/commit/{}".format(*labels) if len(labels) == len(SOURCE_LABELS) else ""
+    notes = release_notes(image, version, digest, source, installed_packages(reference, execute))
+    execute("gh", "release", "create", tag, "--repo", repository, "--target", commit,
+            "--title", f"Postfix {version} ({day:%Y-%m-%d})", "--notes", notes, f"--latest={'true' if latest else 'false'}")
+    return tag
+
+
 def output(**values):
     lines = "".join(f"{k}={v}\n" for k, v in values.items())
     print(lines, end="")
@@ -188,10 +251,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("alpine")
-    for name in ("decide", "verify", "check-push"):
+    for name in ("decide", "verify", "check-push", "github-release"):
         commands.add_parser(name).add_argument("--image", required=True)
-    for name in ("decide", "verify"):
+    for name in ("decide", "verify", "github-release"):
         commands.choices[name].add_argument("--version", required=True)
+    for option in ("--repository", "--digest", "--commit"):
+        commands.choices["github-release"].add_argument(option, required=True)
     commands.choices["decide"].add_argument("--force", action="store_true")
     args = parser.parse_args()
     try:
@@ -204,6 +269,10 @@ def main():
             output(action=action, tags=" ".join(tags), digest=published.get(args.version, ""), reason=reason)
         elif args.command == "verify":
             print(verify(args.image, args.version))
+        elif args.command == "github-release":
+            today = datetime.datetime.now(datetime.timezone.utc).date()
+            tag = github_release(args.repository, args.image, args.version, args.digest, args.commit, today)
+            print(f"created the release {tag}" if tag else f"{args.digest} already has a release")
         else:
             check_push(args.image, os.environ.get("DOCKER_LOGIN", ""), os.environ.get("DOCKER_TOKEN", ""))
     except ReleaseError as error:

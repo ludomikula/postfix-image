@@ -18,6 +18,8 @@ permissions:
 jobs:
   release:
     uses: ./.github/workflows/release-image.yml
+    permissions:
+      contents: write # for the GitHub release of a pushed image
     with:
       force: ${{ inputs.force || github.event.schedule == '47 5 * * 0' }}
     secrets:

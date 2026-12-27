@@ -85,10 +85,19 @@ The version is the one of Alpine's `postfix` package, not of postfix.org.
 
 For an image that never changes, pull by digest.
 
+Each newly pushed image also gets a
+[GitHub release](https://github.com/ludomikula/postfix-image/releases) with its
+digest, the commit it was built from (also in the image's
+`org.opencontainers.image.source` and `.revision` labels) and the packages in it with their licenses.
+The release is named after the package version and the day, such as
+`3.11.8-r0-20261227`.
+
 - A commit to this repository is published by the next run that builds: the weekly
   one, a forced one, or the daily one if Alpine has a newer Postfix that day.
 - Docker Hub sets one tag at a time. If a push stops half-way, the next run sets
   the other tags, as long as Alpine still offers that version.
+- If only the `release` job fails, re-run it. A release missed for any other
+  reason after the tags were set is not created by later runs.
 - Nothing but this workflow may write to the repository on Docker Hub. It needs the
   repository secrets `DOCKER_LOGIN` and `DOCKER_TOKEN`.
 - GitHub switches scheduled workflows off after 60 days without repository

@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import datetime
 import io
 import json
 import tarfile
@@ -193,6 +194,80 @@ class Verify(unittest.TestCase):
             release.published_version(REPOSITORY, OLD, self.execute(database(musl=V)))
 
 
+DAY = datetime.date(2026, 12, 27)
+TAG = f"{V}-20261227"
+COMMIT = "c" * 40
+REPO_URL, REVISION = "https://github.com/build/repository", "d" * 40
+SOURCE = f"{REPO_URL}/commit/{REVISION}"
+PULL = f"docker pull {REPOSITORY}@{NEW}"
+
+
+class GitHubRelease(unittest.TestCase):
+    def create(self, releases=(), refs=(), version=V, digest=NEW, listing=None, labels=f"{REPO_URL} {REVISION}"):
+        """Runs github_release against stand-ins for gh and docker. Returns the tag and the create call."""
+        text = b"P:postfix\nV:3.11.8-r0\nL:IPL-1.0 EPL-2.0\n\nP:musl\nV:1.2.6-r7\nL:MIT\n\n"
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            info = tarfile.TarInfo("installed")
+            info.size = len(text)
+            tar.addfile(info, io.BytesIO(text))
+        self.calls = []
+
+        def execute(*args):
+            self.calls.append(args)
+            if args[:2] == ("gh", "api"):
+                if args[3].endswith("/releases"):
+                    return listing if listing is not None else "".join(json.dumps(r) + "\n" for r in releases).encode()
+                return "".join(f"refs/tags/{r}\n" for r in refs).encode()
+            return {"create": b"c1\n", "cp": archive.getvalue(), "image": f"{labels}\n".encode()}.get(args[1], b"")
+
+        tag = release.github_release("o/r", REPOSITORY, version, digest, COMMIT, DAY, execute)
+        created = [c for c in self.calls if c[:3] == ("gh", "release", "create")]
+        print(f"  releases={[r[0] for r in releases]} refs={list(refs)} {version} -> {tag}")
+        self.assertEqual(len(created), 0 if tag is None else 1)
+        return tag, dict(zip(created[0][4::2], created[0][5::2])) if created else {}, created
+
+    def test_first_release(self):
+        tag, options, created = self.create()
+        self.assertEqual(tag, TAG)
+        self.assertEqual(options["--repo"], "o/r")
+        self.assertEqual(options["--target"], COMMIT)
+        self.assertEqual(options["--title"], f"Postfix {V} (2026-12-27)")
+        self.assertEqual(created[0][-1], "--latest=true")
+        notes = options["--notes"]
+        for part in (PULL, f"Built from {SOURCE}.", "hub.docker.com/r/example/postfix/tags", "| `musl` | 1.2.6-r7 | MIT |"):
+            self.assertIn(part, notes)
+        self.assertLess(notes.index("| `musl`"), notes.index("| `postfix`"))
+        self.assertIn(("docker", "pull", "-q", f"{REPOSITORY}@{NEW}"), self.calls)
+
+    def test_the_source_is_the_one_in_the_image(self):
+        notes = self.create()[1]["--notes"]
+        self.assertNotIn(COMMIT, notes)
+        for labels in (" ", f"{REPO_URL} ", f" {REVISION}"):
+            self.assertNotIn("Built from", self.create(labels=labels)[1]["--notes"])
+
+    def test_a_digest_gets_one_release(self):
+        self.assertIsNone(self.create(releases=[(TAG, f"x\n{PULL}\n")])[0])
+        self.assertEqual(self.create(releases=[(TAG, f"docker pull {REPOSITORY}@{OLD}")])[0], f"{TAG}-2")
+
+    def test_taken_tags_are_skipped(self):
+        self.assertEqual(self.create(releases=[(TAG, None)], refs=[f"{TAG}-2"])[0], f"{TAG}-3")
+        self.assertEqual(self.create(refs=[TAG])[0], f"{TAG}-2")
+
+    def test_latest_is_never_a_lower_version(self):
+        newer = [("3.11.10-r0-20261201", ""), ("not-a-release-tag", "")]
+        self.assertEqual(self.create(releases=newer)[2][0][-1], "--latest=false")
+        older = [("3.11.7-r3-20261201-2", ""), ("v9", "")]
+        self.assertEqual(self.create(releases=older)[2][0][-1], "--latest=true")
+
+    def test_refused(self):
+        for changes in ({"version": "3.11"}, {"digest": ""}, {"digest": "sha256:abc"},
+                        {"listing": b"not json\n"}, {"listing": b'["one"]\n'}):
+            with self.assertRaises(release.ReleaseError):
+                self.create(**changes)
+            self.assertNotIn(("gh", "release"), [c[:2] for c in self.calls])
+
+
 class CheckPush(unittest.TestCase):
     def answer(self, actions):
         claims = json.dumps({"access": [{"name": REPOSITORY, "actions": actions}]}).encode()
@@ -225,6 +300,16 @@ class Command(unittest.TestCase):
 
     def test_error_writes_nothing(self):
         self.assertEqual(self.main(release.ReleaseError("no")), (1, ""))
+
+    def test_github_release_command(self):
+        argv = ["release.py", "github-release", "--image", REPOSITORY, "--version", V, "--repository", "o/r",
+                "--digest", NEW, "--commit", COMMIT]
+        for result, said in ((TAG, f"created the release {TAG}"), (None, "already has a release")):
+            with mock.patch("sys.argv", argv), mock.patch.object(release, "github_release", return_value=result) as create, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(release.main(), 0)
+            self.assertIn(said, out.getvalue())
+            self.assertEqual(create.call_args.args[:5], ("o/r", REPOSITORY, V, NEW, COMMIT))
 
     def test_run(self):
         self.assertEqual(release.run("true"), b"")
