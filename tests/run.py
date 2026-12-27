@@ -1583,7 +1583,8 @@ def image_id(name):
     return sh("docker", "image", "inspect", "-f", "{{.Id}}", name).stdout.strip()
 
 
-def setup():
+def setup(fixtures=True):
+    """Builds the images and, with fixtures, prepares host directories, secrets and the peers."""
     say("== setup")
     if not PREBUILT:
         sh("docker", "build", "-q", "-t", IMAGE, str(IMAGE_DIR))
@@ -1591,6 +1592,9 @@ def setup():
     for image in (IMAGE, TOOLS_IMAGE):
         say(f"  {image} {image_id(image)}")
     teardown()
+    if not fixtures:
+        WORK.mkdir(exist_ok=True)
+        return
     for d in (HOST, OVERRIDE, SECRETS / "tls", CERTS):
         d.mkdir(parents=True, exist_ok=True)
     sh("docker", "run", "--rm", "--network", "none", "-v", f"{HOST}:/base", "-v", f"{IMAGE_DIR}/prepare-host.sh:/p.sh:ro",
@@ -1651,7 +1655,7 @@ def main():
         say(f"not run for {DATABASE}: {', '.join(missing)}")
         return 1
     started, spent = time.time(), {}
-    setup()
+    setup(fixtures=wanted != [t26.__name__])  # the scan needs only the image
     try:
         for test, transport in plan:
             if wanted and test.__name__ not in wanted:

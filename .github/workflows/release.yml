@@ -1,10 +1,11 @@
-# Looks for a new Postfix package every day and rebuilds every week for fixes in the other packages. See release-image.yml.
+# Looks for a new Postfix package every day. Rebuilds every week and publishes if the image changed, for fixes
+# in the other packages. See release-image.yml.
 name: Release
 
 on:
   schedule:
     - cron: "17 4 * * *"
-    - cron: "47 5 * * 0" # weekly: force, see the job below
+    - cron: "47 5 * * 0" # weekly: refresh, see the job below
   workflow_dispatch:
     inputs:
       force:
@@ -21,7 +22,8 @@ jobs:
     permissions:
       contents: write # for the GitHub release of a pushed image
     with:
-      force: ${{ inputs.force || github.event.schedule == '47 5 * * 0' }}
+      force: ${{ inputs.force || false }}
+      refresh: ${{ github.event.schedule == '47 5 * * 0' }}
     secrets:
       DOCKER_LOGIN: ${{ secrets.DOCKER_LOGIN }}
       DOCKER_TOKEN: ${{ secrets.DOCKER_TOKEN }}

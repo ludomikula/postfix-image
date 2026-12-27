@@ -1,4 +1,4 @@
-"""Tests of same-image.sh, push.sh and repair.sh with a stand-in for docker. Needs jq."""
+"""Tests of same-image.sh, push.sh, repair.sh and served.sh with a stand-in for docker. Needs jq."""
 
 import os
 import subprocess
@@ -81,6 +81,19 @@ class Scripts(unittest.TestCase):
         self.assertNotEqual(self.script("push.sh", "i", REPOSITORY), 0)
         self.assertNotEqual(self.script("push.sh", "i", REPOSITORY, *TAGS, IMAGE_ID=""), 0)
         self.assertEqual(self.served(), {})
+
+    def test_served(self):
+        for tag in TAGS:
+            (self.store / tag).write_text(NEW)
+        self.assertEqual(self.script("served.sh", REPOSITORY, NEW, *TAGS), 0)
+        for other in TAGS:
+            (self.store / other).write_text(OLD)
+            self.assertNotEqual(self.script("served.sh", REPOSITORY, NEW, *TAGS), 0)
+            (self.store / other).unlink()
+            self.assertNotEqual(self.script("served.sh", REPOSITORY, NEW, *TAGS), 0)
+            (self.store / other).write_text(NEW)
+        self.assertNotEqual(self.script("served.sh", REPOSITORY, NEW), 0)
+        self.assertNotEqual(self.script("served.sh", REPOSITORY, "", *TAGS), 0)
 
     def test_repair(self):
         self.publish_old()
