@@ -3,6 +3,7 @@
 import argparse
 import base64
 import datetime
+import hashlib
 import io
 import json
 import os
@@ -36,6 +37,8 @@ RELEASE_TAG = re.compile(r"(\d+(?:\.\d+)+-r\d+)-\d{8}(?:-\d+)?")
 HUB_PAGE = "https://hub.docker.com/r/{}/tags"
 # The build sets these: the URL of the repository and the commit it was built from.
 SOURCE_LABELS = ("org.opencontainers.image.source", "org.opencontainers.image.revision")
+XATTR = "SCHILY.xattr."  # how a tar archive names an extended attribute, such as a file capability
+SHOWN_CHANGES = 20  # names in the reason of a weekly release
 
 
 class ReleaseError(Exception):
@@ -173,6 +176,45 @@ def published_version(repository, digest, execute=run):
     return found[PACKAGE]
 
 
+def image_content(image, execute=run):
+    """What a container gets from an image: every path without its times, and apart from them the settings without labels."""
+    container = execute("docker", "create", image).decode().strip()
+    try:
+        archive = execute("docker", "export", container)
+    finally:
+        execute("docker", "rm", container)
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        for member in tar:
+            data = hashlib.sha256(tar.extractfile(member).read()).hexdigest() if member.isfile() else ""
+            attributes = {k: v for k, v in member.pax_headers.items() if k.startswith(XATTR)}
+            files[member.name] = (member.type, member.mode, member.uid, member.gid, member.linkname,
+                                  member.devmajor, member.devminor, attributes, data)
+    try:
+        settings = json.loads(execute("docker", "image", "inspect", "-f", "{{json .Config}}", image))
+        settings.pop("Labels", None)
+    except (ValueError, TypeError, AttributeError) as error:
+        raise ReleaseError(f"unexpected settings of {image}: {error!r}") from error
+    return files, settings
+
+
+def difference(repository, published, version, candidate, execute=run):
+    """Why the candidate must replace the published image of this version. Empty: a container would get the same."""
+    parse(version)  # it goes into the reason, which must stay one line
+    if version not in published:
+        return f"{version} is not published"
+    reference = f"{repository}@{published[version]}"
+    execute("docker", "pull", "-q", reference)
+    (old, old_settings), (new, new_settings) = image_content(reference, execute), image_content(candidate, execute)
+    names = sorted(name for name in old.keys() | new.keys() if old.get(name) != new.get(name))
+    if not names and old_settings == new_settings:
+        return ""
+    more = f" and {len(names) - SHOWN_CHANGES} more" if len(names) > SHOWN_CHANGES else ""
+    settings = "same" if old_settings == new_settings else "changed"
+    # ascii: the reason stays on one line, whatever a file is called.
+    return f"files: {ascii(names[:SHOWN_CHANGES])}{more}, settings: {settings}"
+
+
 def check_push(repository, login, token, get=fetch):
     """Asks for a push token without pushing. Docker Hub leaves out what the login may not do."""
     basic = base64.b64encode(f"{login}:{token}".encode()).decode()
@@ -251,13 +293,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("alpine")
-    for name in ("decide", "verify", "check-push", "github-release"):
+    for name in ("decide", "verify", "compare", "check-push", "github-release"):
         commands.add_parser(name).add_argument("--image", required=True)
-    for name in ("decide", "verify", "github-release"):
+    for name in ("decide", "verify", "compare", "github-release"):
         commands.choices[name].add_argument("--version", required=True)
     for option in ("--repository", "--digest", "--commit"):
         commands.choices["github-release"].add_argument(option, required=True)
     commands.choices["decide"].add_argument("--force", action="store_true")
+    commands.choices["compare"].add_argument("--candidate", required=True)
     args = parser.parse_args()
     try:
         if args.command == "alpine":
@@ -269,6 +312,11 @@ def main():
             output(action=action, tags=" ".join(tags), digest=published.get(args.version, ""), reason=reason)
         elif args.command == "verify":
             print(verify(args.image, args.version))
+        elif args.command == "compare":
+            published = published_tags(args.image)
+            reason = difference(args.image, published, args.version, args.candidate)
+            output(changed="true" if reason else "false", compared=published.get(args.version, ""),
+                   reason=reason or "the published image has the same content")
         elif args.command == "github-release":
             today = datetime.datetime.now(datetime.timezone.utc).date()
             tag = github_release(args.repository, args.image, args.version, args.digest, args.commit, today)

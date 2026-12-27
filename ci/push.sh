@@ -14,6 +14,5 @@ id=$(docker image inspect -f '{{.Id}}' "$SOURCE")
 for tag in "$@"; do
   docker tag "$SOURCE" "$REPOSITORY:$tag"
   docker push -q "$REPOSITORY:$tag"
-  served=$(docker buildx imagetools inspect --raw "$REPOSITORY:$tag" | jq -r '.config.digest')
-  [ "$served" = "$id" ] || { echo "$REPOSITORY:$tag is $served, expected $id" >&2; exit 1; }
+  "$(dirname "$0")/served.sh" "$REPOSITORY" "$id" "$tag"
 done

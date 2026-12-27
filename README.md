@@ -72,14 +72,14 @@ images from the `main` branch.
 | When (UTC) | What happens |
 |---|---|
 | every day, 04:17 | publishes if the latest stable Alpine offers a Postfix package newer than every published one; otherwise stops after the check |
-| every Sunday, 05:47 | rebuilds and replaces the current version, which picks up fixes in the other packages |
+| every Sunday, 05:47 | rebuilds, and publishes if a file or setting of the image differs from the published one, which picks up fixes in the other packages; scans the image for vulnerabilities either way |
 | on request | `gh workflow run release.yml -f force=true` rebuilds and publishes now |
 
 The version is the one of Alpine's `postfix` package, not of postfix.org.
 
 | Tag | Example | Moves when |
 |---|---|---|
-| version with package revision | `3.11.8-r0` | a weekly or forced run rebuilds that version |
+| version with package revision | `3.11.8-r0` | a weekly run with changes, or a forced run, rebuilds that version |
 | version | `3.11.8` | a new package revision or a rebuild |
 | `latest` | | a newer version or a rebuild of the newest one; never to a lower version |
 
@@ -92,17 +92,18 @@ digest, the commit it was built from (also in the image's
 The release is named after the package version and the day, such as
 `3.11.8-r0-20261227`.
 
-- A commit to this repository is published by the next run that builds: the weekly
-  one, a forced one, or the daily one if Alpine has a newer Postfix that day.
-- Docker Hub sets one tag at a time. If a push stops half-way, the next run sets
-  the other tags, as long as Alpine still offers that version.
+- A commit that changes the image is published by the next run that builds: the
+  weekly one, a forced one, or the daily one if Alpine has a newer Postfix that day.
+- Docker Hub sets one tag at a time. If a push stops half-way, the next daily run
+  sets the other tags, as long as Alpine still offers that version.
 - If only the `release` job fails, re-run it. A release missed for any other
   reason after the tags were set is not created by later runs.
 - Nothing but this workflow may write to the repository on Docker Hub. It needs the
   repository secrets `DOCKER_LOGIN` and `DOCKER_TOKEN`.
 - GitHub switches scheduled workflows off after 60 days without repository
   activity, and no run fails then. Turn it on again with
-  `gh workflow enable release.yml`.
+  `gh workflow enable release.yml`. A week without changes makes no release, and
+  whether a release counts as such activity is not verified.
 
 ## What is tested before a release
 

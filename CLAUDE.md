@@ -39,6 +39,7 @@ sudo ./prepare-host.sh /srv/mail    # host directories of a deployment
 Integration suite:
 
 - Watch the log for lines starting `  FAIL` and for `failed check`.
+- `tests/run.sh t26` alone prepares nothing and starts no peers.
 - Test names are matched exactly (`t07` does not run `t07a`). A name that does not run for the chosen database is an error.
 - Only one run at a time: container names, the Compose project `nxtest`, subnets and `postfix-image:*` tags are fixed.
 
@@ -48,7 +49,7 @@ Integration suite:
 
 ### Releases (`.github/workflows/`, `ci/`)
 
-`release.yml` (daily, weekly forced, manual) calls `release-image.yml`: check, build, test, then publish or repair. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both unit test files before anything else. A commit is published by the next weekly run, or at once with `force`.
+`release.yml` (daily, weekly refresh, manual) calls `release-image.yml`: check, build, test, then publish or repair. A refresh publishes only if `ci/release.py compare` finds the built image different from the published one; otherwise only the scan (t26) runs. `ci/served.sh` lets a re-run `publish` finish without pushing. Decisions are in `ci/release.py`; `ci/push.sh`, `ci/repair.sh` and `ci/same-image.sh` move and compare images; `ci/release.py github-release` then creates the GitHub release of a pushed image. The workflow runs both unit test files before anything else. A commit that changes the image is published by the next weekly run; `force` publishes at once.
 
 ### `postfix-init` (`init/`)
 

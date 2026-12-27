@@ -137,3 +137,4 @@ The code in `ci/`, `.github/` and `tests/` is authoritative where it differs fro
 - A tag without a digest and a Docker time-out or launch failure stop the run with an error.
 - The `repair` job reads Alpine and the tags again before it writes, instead of using the outputs of `check`.
 - t26 also blocks on critical and high secret findings.
+- Since [improvements phase 1](improvements-p1-skip-unchanged-plan.md), decision 1 holds only for changed images: the weekly run builds every time and publishes only if the image differs.
