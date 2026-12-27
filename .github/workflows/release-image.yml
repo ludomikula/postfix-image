@@ -80,6 +80,7 @@ jobs:
       image_id: ${{ steps.build.outputs.image_id }}
       changed: ${{ steps.compare.outcome == 'skipped' && 'true' || steps.compare.outputs.changed }}
       compared: ${{ steps.compare.outputs.compared }}
+      build_tag: ${{ steps.tag.outputs.build_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,6 +116,14 @@ jobs:
         env:
           CHANGED: ${{ steps.compare.outputs.changed }}
           REASON: ${{ steps.compare.outputs.reason }}
+      # Chosen here and not in publish: a publish that is started again then uses the same one.
+      - id: tag
+        name: The permanent tag of this build
+        if: steps.compare.outputs.changed != 'false'
+        run: python3 ci/release.py build-tag --image "$IMAGE" --version "$VERSION" --repository "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
       - run: docker save -o "$ARCHIVE" "$TEST_IMAGE" "$TOOLS_IMAGE"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -181,9 +190,11 @@ jobs:
     timeout-minutes: 20
     env:
       IMAGE_ID: ${{ needs.build.outputs.image_id }}
+      BUILD_TAG: ${{ needs.build.outputs.build_tag }}
     outputs:
       version: ${{ needs.check.outputs.version }}
       digest: ${{ steps.pushed.outputs.digest }}
+      build_tag: ${{ needs.build.outputs.build_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -205,7 +216,7 @@ jobs:
         name: Did an earlier attempt of this job already set every tag
         run: |
           # shellcheck disable=SC2086 # one argument for each tag
-          if ci/served.sh "$IMAGE" "$IMAGE_ID" $TAGS; then echo "served=true" >> "$GITHUB_OUTPUT"; fi
+          if ci/served.sh "$IMAGE" "$IMAGE_ID" "$BUILD_TAG" $TAGS; then echo "served=true" >> "$GITHUB_OUTPUT"; fi
         env:
           TAGS: ${{ steps.applicable.outputs.tags }}
       - id: decide
@@ -223,6 +234,14 @@ jobs:
         env:
           PUBLISHED: ${{ steps.decide.outputs.digest }}
           COMPARED: ${{ needs.build.outputs.compared }}
+      # Never written twice: an earlier attempt may have set it, or another run may have taken the name since.
+      - id: tag
+        name: Is the permanent tag still to be set
+        if: steps.served.outputs.served != 'true'
+        run: |
+          if ci/served.sh "$IMAGE" "$IMAGE_ID" "$BUILD_TAG"; then exit 0; fi
+          python3 ci/release.py check-free --image "$IMAGE" --tag "$BUILD_TAG"
+          echo "missing=$BUILD_TAG" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: steps.served.outputs.served != 'true'
         with:
@@ -234,19 +253,17 @@ jobs:
           # shellcheck disable=SC2086 # one argument for each tag
           ci/push.sh "$TEST_IMAGE" "$IMAGE" $TAGS
         env:
-          TAGS: ${{ steps.decide.outputs.tags }}
+          TAGS: ${{ steps.tag.outputs.missing }} ${{ steps.decide.outputs.tags }}
       - id: pushed
         name: The digest of the pushed image
         run: |
           # The tags are set by now, so a passing registry error must not lose the release.
           for attempt in 1 2 3 4 5; do
-            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$VERSION") && break
+            digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$BUILD_TAG") && break
             [ "$attempt" != 5 ] || exit 1
             sleep 15
           done
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-        env:
-          VERSION: ${{ needs.check.outputs.version }}
 
   repair:
     needs: check
@@ -257,6 +274,7 @@ jobs:
     outputs:
       version: ${{ steps.decide.outputs.action == 'repair' && steps.alpine.outputs.version || '' }}
       digest: ${{ steps.decide.outputs.action == 'repair' && steps.decide.outputs.digest || '' }}
+      build_tag: ${{ steps.tag.outputs.build_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -270,6 +288,16 @@ jobs:
         run: python3 ci/release.py decide --image "$IMAGE" --version "$VERSION"
         env:
           VERSION: ${{ steps.alpine.outputs.version }}
+      - id: tag
+        name: The permanent tag of the published build, or a new one
+        if: steps.decide.outputs.action == 'repair'
+        run: >-
+          python3 ci/release.py build-tag --image "$IMAGE" --version "$VERSION" --repository "$GITHUB_REPOSITORY"
+          --digest "$DIGEST"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.alpine.outputs.version }}
+          DIGEST: ${{ steps.decide.outputs.digest }}
       # Nothing is written if the tags were set meanwhile or a newer version is out.
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: steps.decide.outputs.action == 'repair'
@@ -283,7 +311,7 @@ jobs:
           ci/repair.sh "$IMAGE" "$DIGEST" $TAGS
         env:
           DIGEST: ${{ steps.decide.outputs.digest }}
-          TAGS: ${{ steps.decide.outputs.tags }}
+          TAGS: ${{ steps.tag.outputs.missing }} ${{ steps.decide.outputs.tags }}
 
   # A GitHub release for each pushed image, in the calling repository. Re-running it is safe.
   release:
@@ -304,8 +332,9 @@ jobs:
           persist-credentials: false
       - run: >-
           python3 ci/release.py github-release --image "$IMAGE" --version "$VERSION" --digest "$DIGEST"
-          --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA"
+          --repository "$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --tag "$BUILD_TAG"
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.publish.outputs.version || needs.repair.outputs.version }}
           DIGEST: ${{ needs.publish.outputs.digest || needs.repair.outputs.digest }}
+          BUILD_TAG: ${{ needs.publish.outputs.build_tag || needs.repair.outputs.build_tag }}

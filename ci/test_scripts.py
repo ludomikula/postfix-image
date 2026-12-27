@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 REPOSITORY = "example/postfix"
 LOCAL = "sha256:local"
 OLD, NEW, FOREIGN = "sha256:old", "sha256:new", "sha256:foreign"
-TAGS = ["3.11.8-r0", "3.11.8", "latest"]
+TAGS = ["3.11.8-r0-20261227", "3.11.8-r0", "3.11.8", "latest"]
 
 # The registry is a directory: one file for each tag, holding what the tag serves.
 # REFUSE names a tag that cannot be written, SERVE replaces what gets stored.
@@ -96,9 +96,17 @@ class Scripts(unittest.TestCase):
         self.assertNotEqual(self.script("served.sh", REPOSITORY, "", *TAGS), 0)
 
     def test_repair(self):
+        build, version, *moving = TAGS
         self.publish_old()
-        (self.store / TAGS[0]).write_text(NEW)
-        self.assertEqual(self.script("repair.sh", REPOSITORY, NEW, "3.11.8", "latest"), 0)
+        (self.store / build).unlink()
+        (self.store / version).write_text(NEW)
+        self.assertEqual(self.script("repair.sh", REPOSITORY, NEW, build, *moving), 0)
+        self.assertEqual(self.served(), dict.fromkeys(TAGS, NEW))
+        # A build tag that is set is not among the tags to repair, so a refusal to change it does not matter.
+        self.publish_old()
+        for tag in (build, version):
+            (self.store / tag).write_text(NEW)
+        self.assertEqual(self.script("repair.sh", REPOSITORY, NEW, *moving, REFUSE=build), 0)
         self.assertEqual(self.served(), dict.fromkeys(TAGS, NEW))
 
     def test_repair_failures(self):
