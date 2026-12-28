@@ -79,7 +79,7 @@ Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must n
 
 ### Tests (`tests/`)
 
-`run.py` builds the image, starts the peers from `compose.yml` on internal networks and drives Postfix with `client.py`. `peers/peers.py` stands in for the milter, policy service, token introspection and outside mail servers. `t01` to `t12` run over TCP and again over UNIX sockets (the `transport` argument). Controls remove one guard, mostly through an override, to prove a test can fail. New tests go into `BOTH_TRANSPORTS` or `ONCE`; one that depends on accounts also into `ACCOUNT_TESTS`, so that it runs for every database.
+`run.py` builds the image, starts the peers from `compose.yml` on internal networks and drives Postfix with `client.py`. `peers/peers.py` stands in for the milter, policy service, token introspection and outside mail servers. `t01` to `t12` run over TCP and again over UNIX sockets (the `transport` argument). Controls remove one guard, mostly through an override, to prove a test can fail. New tests go into `BOTH_TRANSPORTS` or `ONCE`; one that depends on accounts also into `ACCOUNT_TESTS`, so that it runs for every database. A warning that a test causes on purpose gets an entry in `EXPECTED_COMPLAINTS`: daemon, severity and failure. Any other warning, also a harmless one, is shown to the user, who decides each one.
 
 ## Constraints
 
