@@ -659,7 +659,10 @@ docker compose cp postfix:/lib/apk/db/installed - | tar -xO | grep -A1 '^P:postf
 docker run --rm postfix-tools apk list --installed postfix
 ```
 
-Logs go to stdout. Stopping cuts open sessions; accepted mail stays in the queue.
+Logs go to stdout. Every TLS session is logged with its protocol and cipher, and
+newly accepted mail gets a long queue id that is not used again
+(`enable_long_queue_ids`), so one message can be followed through the log.
+Stopping cuts open sessions; accepted mail stays in the queue.
 
 ## Limits
 

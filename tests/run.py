@@ -104,6 +104,9 @@ TEST_SECRETS = (LOGIN_PASSWORD, DB_PASSWORD, RELAY_PASSWORD, MYSQL_PASSWORD, MYS
 FAILURES = []
 TRANSCRIPT = []
 COMPLAINTS = []  # of the running test, from all its containers
+# What differs between complaints of one kind: numbers, and queue ids. A long id has no vowels, and a z
+# before its last part, which has none; a short one is hexadecimal.
+VARYING = re.compile(r"\b[0-9B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z]{10,}z[0-9B-DF-HJ-NP-TV-Zb-df-hj-np-tv-y]+\b|\b[0-9A-F]{10,}\b|\d+")
 NEXT_EXT_IP = [100]
 
 
@@ -263,7 +266,7 @@ def judge_complaints(test):
         remove_postfix()
     kinds = {}
     for line in complaints("\n".join(COMPLAINTS), EXPECTED_COMPLAINTS.get(test, ())):
-        kinds.setdefault(re.sub(r"\b[0-9A-F]{10,}\b|\d+", "N", line), []).append(line)
+        kinds.setdefault(VARYING.sub("N", line), []).append(line)
     for lines in kinds.values():
         shown = lines[0]
         for secret in TEST_SECRETS:
@@ -474,6 +477,7 @@ def t01(transport):
     subject = f"t01-{transport}"
     d = internet(f"from={OUTSIDE}", f"to={ANN},info@other.test", f"body={subject}")
     expect(d.queued(), "accepted and queued")
+    expect(re.search(r"queued as (?=\w*z)[0-9A-Za-z]{11,}", d.text), "with a long queue id")
     expect(delivered(ANN, subject) and delivered(BOB, subject), "delivered to the mailbox and both alias targets")
     text = mailbox_text(ANN)
     expect("X-Filtered: yes" in text, "milter header present")
@@ -817,6 +821,8 @@ def t14(transport):
 
     relay("ok@remote.test")
     expect(received("ok@remote.test"), "relayed")
+    expect(re.search(r"postfix/smtp\[\d+\]: \w+ TLS connection established to \S+:2525: TLSv1\.\d with cipher ", logs()),
+           "the outgoing TLS session is logged with protocol and cipher")
     expect(any("tls=TLSv1." in line and "auth=True" in line and "<ok@remote.test>" in line for line in peer_log().splitlines()),
            "that connection used TLS and logged in")
     relay("badpw@remote.test", password="wrong")
@@ -850,6 +856,8 @@ def t15(transport):
     # A client postscreen has not seen yet is served by tlsproxy.
     d = internet("tls=start", "maxtls=1.1", ip="10.231.63.70")
     expect("TLS: TLSv1.1" not in d.text, "tlsproxy: no TLS 1.1 session")
+    expect(re.search(r"smtpd\[\d+\]: Anonymous TLS connection established from \S+: TLSv1\.\d with cipher ", logs()),
+           "an incoming TLS session is logged with protocol and cipher")
     restart_stack(transport, env={"POSTFIX_RELAYHOST": "[peers]:2526", "POSTFIX_RELAY_CA_FILE": "/run/secrets/relay-ca.crt"})
     services_socket("from=noreply@example.test", "to=oldtls@remote.test", "body=t15", show=False)
     expect(not received("oldtls@remote.test", 8), "receiver with TLS 1.1 only: not delivered")
@@ -1639,6 +1647,12 @@ def t32(transport):
     for line in (stamp + "postfix/smtp[101]: A1: to=<a@b>, status=deferred (host said: 451 warning: fatal: x)", "postfix-init: fatal: x",
                  "postfix-init: service smtpd/pass: trial run failed: postfix/smtpd: fatal: x", "postfix-init: WARNING: x may weaken y"):
         expect(not complaints(line), f"not a complaint of Postfix: {line}")
+    one, other = (f"postfix/cleanup[{pid}]: warning: {queue}: x" for pid, queue in ((7, "4YGzLx0p3tz1yZl"), (81, "4YH0b2Kq9fz2Rw")))
+    expect(VARYING.sub("N", one) == VARYING.sub("N", other), "two messages give one kind of complaint")
+    expect(VARYING.sub("N", "A1B2C3D4E5: x") == VARYING.sub("N", "F6E7D8C9B0: x"), "also with short queue ids")
+    expect(VARYING.sub("N", "smtp1mxprxy") != VARYING.sub("N", "smtp1mxgwyy"), "control: a host name is not a queue id")
+    expect(VARYING.sub("N", "mxA1B2C3D4E5") != VARYING.sub("N", "mxF6E7D8C9B0"), "control: nor is one that ends in hexadecimal")
+    expect(VARYING.sub("N", "authentication") == "authentication", "control: a long word is not a queue id")
     line = stamp + "postfix/postscreen[9]: warning: cannot connect to service private/smtpd: No such file or directory"
     expect(complaints(line, EXPECTED_COMPLAINTS[t10]), "what t10 allows for smtpd is not allowed for postscreen")
     restart_stack(transport, env={"POSTFIX_RATE_MSG_PER_MIN": "2"})

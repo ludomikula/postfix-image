@@ -1,5 +1,7 @@
 compatibility_level = 3.11
 maillog_file = /dev/stdout
+# Queue ids that are not used again, so that one message can be followed in the log.
+enable_long_queue_ids = yes
 queue_directory = {{.QueueDir}}
 data_directory = {{.DataDir}}
 command_directory = /usr/sbin
@@ -54,6 +56,10 @@ smtp_tls_protocols = >=TLSv1.2
 smtp_tls_mandatory_protocols = >=TLSv1.2
 lmtp_tls_protocols = >=TLSv1.2
 lmtp_tls_mandatory_protocols = >=TLSv1.2
+# One line for every TLS session, with its protocol and cipher.
+smtpd_tls_loglevel = 1
+smtp_tls_loglevel = 1
+lmtp_tls_loglevel = 1
 smtp_tls_CAfile = {{.S.RelayCA}}
 {{- if .S.Relayhost}}
 relayhost = {{.S.Relayhost}}
