@@ -157,7 +157,9 @@ over UNIX sockets. Among other things it covers:
   no test password appears in any output;
 - per database: account changes at run time; for the database servers an outage;
   for MySQL the server certificate and the handling of the password; for SQLite
-  writes during lookups, journal modes and a replaced file.
+  writes during lookups, journal modes and a replaced file;
+- every line of Postfix's log is checked: a warning that no test expects fails
+  the run.
 
 Where a protection is tested, a control usually removes it and expects the
 opposite result, so that a test that cannot fail is noticed.

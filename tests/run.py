@@ -50,6 +50,7 @@ MYSQL_PASSWORD, LDAP_PASSWORD = "test-mysql-password", "test-ldap-password"  # c
 MYSQL_RO_PASSWORD = "test-ro # pw's \"x\""  # mysql/01-accounts.sql; the characters must survive the lookup file
 SQLITE_DIR = "/run/mail-sqlite"  # in the sqlite service
 MASKED = "password = (value not shown)"
+NO_SASL = "fatal: no SASL authentication mechanisms"
 NO_ANSWER = 60  # seconds in which a lookup without a time limit must not answer
 
 
@@ -95,8 +96,14 @@ LONG_LOG_NAME = 5000  # far longer than any real log name
 HUNG = "neither started nor exited"
 CAPABILITIES = ["SETUID", "SETGID", "DAC_OVERRIDE"]
 
+# A complaint of Postfix itself, under any syslog_name. Text that a server or client sent is not at this place in the
+# line. Not covered: lines without one of the four words, and those of postfix-init.
+COMPLAINT = re.compile(r"^(?:\w{3} [ \d]\d [\d:]{8} \S+ )?((?!postfix-init: )\S+: (?:warning|error|fatal|panic): .*)$", re.M)
+
+TEST_SECRETS = (LOGIN_PASSWORD, DB_PASSWORD, RELAY_PASSWORD, MYSQL_PASSWORD, MYSQL_RO_PASSWORD, LDAP_PASSWORD, TOKEN, MARKER)
 FAILURES = []
 TRANSCRIPT = []
+COMPLAINTS = []  # of the running test, from all its containers
 NEXT_EXT_IP = [100]
 
 
@@ -218,7 +225,10 @@ def run_args(env, mounts=None, caps=None, dns=DNS_ADDR, extra=(), etc=None):
 
 
 def remove_postfix():
-    logs()  # kept for the search for secrets
+    sh("docker", "kill", POSTFIX, check=False)  # so that nothing is logged after the log was read
+    if not stopped():
+        expect(False, "Postfix stopped before its log was read")
+    collect_complaints()
     sh("docker", "rm", "-f", POSTFIX, check=False)
 
 
@@ -227,9 +237,53 @@ def logs():
     return done.stdout + done.stderr
 
 
+def complaints(log, allowed=()):
+    """Warnings, errors, fatal errors and panics of Postfix that no pattern allows."""
+    return [line for line in COMPLAINT.findall(log) if not any(re.search(pattern, line) for pattern in allowed)]
+
+
+def collect_complaints():
+    """Reads the log of the container, if there is one. The log is also kept for the search for secrets."""
+    found = sh("docker", "ps", "-aq", "--filter", f"name=^{POSTFIX}$", check=False)
+    if found.returncode != 0:
+        expect(False, f"the containers can be listed: docker ps ended with {found.returncode}")
+    elif found.stdout.strip():
+        done = sh("docker", "logs", POSTFIX, check=False)
+        if done.returncode != 0:  # its output is not shown: it can hold what the log holds
+            expect(False, f"the log of Postfix can be read: docker logs ended with {done.returncode}")
+        else:
+            COMPLAINTS.extend(complaints(done.stdout + done.stderr))
+
+
+def judge_complaints(test):
+    """Fails if the test made Postfix complain in a way that is not listed for it. Prints every kind once."""
+    if os.environ.get("KEEP"):
+        collect_complaints()
+    else:
+        remove_postfix()
+    kinds = {}
+    for line in complaints("\n".join(COMPLAINTS), EXPECTED_COMPLAINTS.get(test, ())):
+        kinds.setdefault(re.sub(r"\b[0-9A-F]{10,}\b|\d+", "N", line), []).append(line)
+    for lines in kinds.values():
+        shown = lines[0]
+        for secret in TEST_SECRETS:
+            shown = shown.replace(secret, "(secret)")
+        say(f"    UNEXPECTED {test.__name__} {len(lines)} x {shown}")
+    expect(not kinds, "nothing unexpected in Postfix's log")
+
+
 def running():
     done = sh("docker", "inspect", "-f", "{{.State.Running}}", POSTFIX, check=False)
     return done.stdout.strip() == "true"
+
+
+def stopped():
+    """Whether docker says that Postfix does not run, or that there is no such container. A failed call says neither."""
+    state = sh("docker", "inspect", "-f", "{{.State.Running}}", POSTFIX, check=False)
+    if state.returncode == 0:
+        return state.stdout.strip() == "false"
+    found = sh("docker", "ps", "-aq", "--filter", f"name=^{POSTFIX}$", check=False)  # not right after a kill: ps lags
+    return found.returncode == 0 and not found.stdout.strip()
 
 
 def health():
@@ -877,6 +931,7 @@ def t17(transport):
     # Control: with a queue that does not outlive the container the message is lost.
     scratch = f"{WORK}/scratch-queue"
     for case in ("first", "second"):
+        remove_postfix()  # it may still run on that queue
         as_root("rm -rf /work/scratch-queue && mkdir /work/scratch-queue")
         sh("docker", "run", "--rm", "--network", "none", "-v", f"{scratch}:/base/queue", "-v", f"{IMAGE_DIR}/prepare-host.sh:/p.sh:ro",
            TOOLS_IMAGE, "sh", "/p.sh", "/base")
@@ -891,7 +946,9 @@ def t17(transport):
             expect(bool(kept), "control: a message is queued on the throwaway queue")
     left = as_root("find /work/scratch-queue/deferred /work/scratch-queue/active /work/scratch-queue/incoming -type f").stdout.split()
     expect(not left, "control: after recreation without the same queue the message is gone")
-    as_root("rm -rf /work/scratch-queue")
+    if not os.environ.get("KEEP"):
+        remove_postfix()
+        as_root("rm -rf /work/scratch-queue")
 
 
 def t18(transport):
@@ -996,6 +1053,7 @@ def t19(_):
     printed = done.stdout + done.stderr
     expect(printed.startswith(name) and "no transport type specified" in printed,
            f"placeholder of {length}: a name of {LONG_LOG_NAME} characters is printed whole, got {printed[:80]!r}")
+    COMPLAINTS.extend(complaints(printed, (rf"^{name}/smtpd(\[\d+\])?: fatal: no transport type specified$",)))
 
     say("  control: the same broken input given to master directly")
     etc = WORK / "broken-etc"
@@ -1151,8 +1209,11 @@ def t22(_):
     def becomes(state, seconds=45):
         return wait_for(lambda: health() == state, seconds)
 
+    def output():
+        return sh("docker", "inspect", "-f", "{{range .State.Health.Log}}{{.Output}}{{end}}", POSTFIX).stdout.strip()
+
     def reason():
-        out = sh("docker", "inspect", "-f", "{{range .State.Health.Log}}{{.Output}}{{end}}", POSTFIX).stdout.strip()
+        out = output()
         say("    " + out.splitlines()[-1][:200] if out else "    (no output)")
 
     restart_stack("tcp")
@@ -1191,7 +1252,9 @@ def t22(_):
         as_root("cat /work/chain.good > /work/secrets/tls/chain.pem")
     restart_stack("tcp", env={"POSTFIX_SASL_TARGET": "inet:peers:9999"},
                   master="smtpd pass - - n - - smtpd\n -o smtpd_sasl_auth_enable=yes\n")
-    expect(becomes("unhealthy"), "smtpd that dies at connect: unhealthy")
+    # Unhealthy is also a container that is still starting. The reason tells that smtpd was asked, its log that it died.
+    expect(wait_for(lambda: health() == "unhealthy" and "waiting for 220" in output() and NO_SASL in logs(), 45),
+           "smtpd that dies at connect: unhealthy")
     reason()
 
 
@@ -1462,9 +1525,10 @@ def t30(_):
         compose("unpause", service)
 
     set_override()
-    sh("docker", "rm", "-f", POSTFIX, check=False)
+    remove_postfix()
     done = sh("docker", "run", "--rm", "--network", NET_INT, *run_args(base_env("tcp")), IMAGE, "check", check=False)
     text = done.stdout + done.stderr
+    COMPLAINTS.extend(complaints(text))  # this container has no name and is gone
     expect(done.returncode == 0 and MASKED in text and MYSQL_RO_PASSWORD not in text, "check masks the password")
 
     disk = WORK / "disk"
@@ -1566,10 +1630,70 @@ def t31(transport):
         refused(f"SQLite: {what}", 14, env=use(name))
 
 
+def t32(transport):
+    """The check of Postfix's log finds complaints, and only those."""
+    stamp = "Dec 27 10:14:18 mx "
+    for line in (stamp + "postfix/smtp[101]: panic: x", "postfix/master: fatal: x", "Dec  7 10:14:18 mx postfix/submission/smtpd[7]: error: x",
+                 stamp + "mx1/smtpd[9]: warning: x", "mx1/smtpd: fatal: x"):  # the last two: syslog_name = mx1
+        expect(len(complaints(line)) == 1 and not complaints(line, (": x$",)), f"found, unless it is allowed: {line}")
+    for line in (stamp + "postfix/smtp[101]: A1: to=<a@b>, status=deferred (host said: 451 warning: fatal: x)", "postfix-init: fatal: x",
+                 "postfix-init: service smtpd/pass: trial run failed: postfix/smtpd: fatal: x", "postfix-init: WARNING: x may weaken y"):
+        expect(not complaints(line), f"not a complaint of Postfix: {line}")
+    line = stamp + "postfix/postscreen[9]: warning: cannot connect to service private/smtpd: No such file or directory"
+    expect(complaints(line, EXPECTED_COMPLAINTS[t10]), "what t10 allows for smtpd is not allowed for postscreen")
+    restart_stack(transport, env={"POSTFIX_RATE_MSG_PER_MIN": "2"})
+    internet(f"from={OUTSIDE}", f"to={ANN}", "repeat=4")
+    expect(complaints(logs()), "control: a rate limit is a complaint when nothing is allowed")
+    expect(not complaints(logs(), EXPECTED_COMPLAINTS[t16]), "and none with the patterns of t16")
+
+
+# How the complaints of one daemon begin; smtpd is also that of the submission ports and sockets.
+SMTPD = r"^postfix/([\w-]+/)?smtpd\[\d+\]: warning: "
+MASTER = r"^postfix/master\[\d+\]: warning: "
+OLD_TLS = SMTPD + r"TLS library problem: .*unsupported protocol"  # a client with TLS 1.1
+RATE_LIMIT = SMTPD + r"[\w ]+ rate limit exceeded: "
+LOGIN_SERVER_GONE = (SMTPD + r"SASL: Connect to Dovecot auth socket '\S+' failed: ",
+                     r"^postfix/([\w-]+/)?smtpd\[\d+\]: " + NO_SASL,
+                     MASTER + r"process \S+/smtpd pid \d+ exit status 1$", MASTER + r"\S+/smtpd: bad command startup")
+CONNECT = r"^postfix/proxymap\[\d+\]: warning: connect to "
+LOOKUP_FAILED = r"^postfix/trivial-rewrite\[\d+\]: warning: virtual_mailbox_domains.* (table lookup problem|lookup failure)$"
+DATABASE_GONE = (LOOKUP_FAILED,  # no address, no socket
+                 CONNECT + r'pgsql server \S+: (could not translate host name "postgres"|connection to server on socket "/run/mail/pg/\.s\.PGSQL\.5432" failed: No such file)',
+                 CONNECT + r"mysql server (inet:(mysql|mariadb):3306: Unknown server host|unix:/run/mail/mysql/mysql\.sock: "
+                           r"Can't connect to local server through socket '/run/mail/mysql/mysql\.sock' \(2\))")
+DATABASE_REFUSED = (LOOKUP_FAILED,  # wrong certificate or name, no TLS, no answer
+                    CONNECT + r"mysql server inet:(db-alias-)?(mysql|mariadb):3306: (TLS/SSL error: (Hostname verification failed|"
+                    r"self-signed certificate|SSL is required, but the server does not support it)|Lost connection to server at 'handshake: )")
+# What each test makes Postfix complain about on purpose. Anything else fails the test. Each pattern names the daemon, the
+# severity and the failure. A complaint that no test causes on purpose is not added here without the owner's decision.
+EXPECTED_COMPLAINTS = {
+    t02: (SMTPD + r"\S+: SASL \S+ authentication failed: ",),  # wrong password, inactive token
+    t03: (SMTPD + r"\S+: request longer than \d+: AUTH XOAUTH2 ",  # the control
+          SMTPD + r"\S+: SASL XOAUTH2 authentication failed: Invalid base64 data"),
+    t10: (*LOGIN_SERVER_GONE, SMTPD + r"host or service (peers|dovecot):\d+ not found: ",
+          SMTPD + r"(connect to|connect to Milter service|problem talking to server) \S*(peers:\d+|/absent\.sock)\S*: ",
+          r"^postfix/dnsblog\[\d+\]: warning: dnsblog_query: lookup error for DNS query \S*dnsbl\.test"),
+    t10a: DATABASE_GONE,
+    t12: (SMTPD + r"connect to Milter service \S*(peers:\d+|/milter\.sock): ", SMTPD + r"host or service peers:\d+ not found: "),
+    t14: (r"^postfix/smtp\[\d+\]: warning: SASL authentication failure: No worthy mechs found",),  # an unverified relay gets no password
+    t15: (OLD_TLS, r"^postfix/smtp\[\d+\]: warning: TLS library problem: .*alert protocol version"),  # a server with TLS 1.1
+    t16: (RATE_LIMIT, r"^postfix/(cleanup|smtpd)\[\d+\]: warning: \w+: queue file size limit exceeded",
+          r"^postfix/cleanup\[\d+\]: warning: mail_stream_cleanup: close error"),
+    t20: (OLD_TLS,),
+    t22: (SMTPD + r"SASL: Connect to Dovecot auth socket 'inet:peers:9999' failed: Connection refused",  # smtpd that dies
+          *LOGIN_SERVER_GONE[1:],  # at connect
+          SMTPD + r"TLS library problem: .*PEM routines", SMTPD + r"error loading private keys and certificates from: "),  # damaged key
+    t30: DATABASE_REFUSED,
+    t31: (r"^postfix/proxymap\[\d+\]: fatal: dict_sqlite_lookup: \S+: SQL prepare failed: (database is locked|unable to open database file)",
+          # what follows when proxymap dies: the write lock on a rollback journal, and WAL without a writer
+          MASTER + r"(process )?/usr/libexec/postfix/proxymap(: bad command startup -- throttling| pid \d+ exit status 1)$",
+          r"^postfix/trivial-rewrite\[\d+\]: warning: dict_proxy_lookup: service proxymap: Application error"),
+    t32: (RATE_LIMIT,),
+}
 ACCOUNT_TESTS = [t01, t06, t07, t08, t09, t10a, t12, t23]
 ONLY_FOR = {t30: ("mysql", "mariadb"), t31: ("sqlite",)}
 BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10a, t10, t11, t12]
-ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31]
+ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31, t32]
 
 
 def plan_for(name):
@@ -1634,7 +1758,8 @@ def setup(fixtures=True):
 
 
 def teardown():
-    remove_postfix()
+    logs()  # kept for the search for secrets
+    sh("docker", "rm", "-f", POSTFIX, check=False)
     sh("docker", "rm", "-f", "nxt-client", "nxt-export", check=False)
     compose("down", "-v", "--remove-orphans", check=False)
     if WORK.exists():
@@ -1644,7 +1769,7 @@ def teardown():
 def check_secrets_not_printed():
     say("== no secrets in output or logs")
     text = "\n".join(TRANSCRIPT) + compose("logs", "--no-log-prefix", check=False).stdout
-    for secret in (LOGIN_PASSWORD, DB_PASSWORD, RELAY_PASSWORD, MYSQL_PASSWORD, MYSQL_RO_PASSWORD, LDAP_PASSWORD, TOKEN, MARKER):
+    for secret in TEST_SECRETS:
         lines = [line for line in text.splitlines() if secret in line]
         expect(not lines, f"secret not printed ({len(lines)} lines)")
 
@@ -1669,9 +1794,17 @@ def main():
             begun = time.time()
             say(f"\n== {test.__name__} [{transport}] {test.__doc__.strip().splitlines()[0]} (+{begun - started:.0f} s)")
             try:
+                try:
+                    remove_postfix()  # what setup or KEEP left does not count for this test
+                finally:
+                    COMPLAINTS.clear()
                 test(transport)
             except Exception as error:  # a broken test must not hide the others
                 expect(False, f"{test.__name__} [{transport}] raised {type(error).__name__}: {str(error)[-1500:]}")
+            try:
+                judge_complaints(test)
+            except Exception as error:
+                expect(False, f"the log of {test.__name__} can be judged: {type(error).__name__}")
             spent[test.__name__] = spent.get(test.__name__, 0) + time.time() - begun
         check_secrets_not_printed()
     finally:
