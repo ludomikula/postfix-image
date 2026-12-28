@@ -749,6 +749,8 @@ the internet, to download its database. `tests/run.sh t05 t07` runs some tests,
 `KEEP=1` leaves the containers up, and `NXT_PREBUILT=1` tests the existing
 `postfix-image:test` and `postfix-image:tools` without rebuilding them.
 
+Report a vulnerability privately: see [SECURITY.md](SECURITY.md).
+
 ## License
 
 The files in this repository are under the [MIT License](LICENSE).
