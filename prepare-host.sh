@@ -1,6 +1,7 @@
 #!/bin/sh
 # Creates the host directories of the Postfix container with the owners and modes
 # it checks at start. Run once as root:  ./prepare-host.sh /srv/mail
+# queue and data may be mounted noexec on the host; this script mounts nothing.
 # The owners of the socket directories are the UIDs of the peers that create the
 # sockets; override them with PG_UID, MYSQL_UID, SQLITE_UID (the
 # writer of the database), LMTP_UID, SASL_UID, MILTER_UID, POLICY_UID.

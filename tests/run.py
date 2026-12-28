@@ -6,6 +6,7 @@ show that a test can fail. Secrets are searched for in all output at the end.
 
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -95,6 +96,8 @@ CLIENTS_GID, SUBMISSION_GID, STATS_GID = "10030", "10031", "10032"
 LONG_LOG_NAME = 5000  # far longer than any real log name
 HUNG = "neither started nor exited"
 CAPABILITIES = ["SETUID", "SETGID", "DAC_OVERRIDE"]
+PIDS_LIMIT, MEMORY_LIMIT = "1024", "1536m"  # as in the README's Compose example; t33 compares them
+TMPFS_ETC = "/etc/postfix:size=1m,mode=755,noexec,nosuid,nodev"
 
 # A complaint of Postfix itself, under any syslog_name. Text that a server or client sent is not at this place in the
 # line. Not covered: lines without one of the four words, and those of postfix-init.
@@ -196,11 +199,12 @@ def set_override(main="", master=""):
         target.unlink()
 
 
-def run_args(env, mounts=None, caps=None, dns=DNS_ADDR, extra=(), etc=None):
+def run_args(env, mounts=None, caps=None, dns=DNS_ADDR, extra=(), etc=None, pids=PIDS_LIMIT, memory=MEMORY_LIMIT):
     args = ["--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL"]
     for cap in CAPABILITIES if caps is None else caps:
         args += ["--cap-add", cap]
-    args += ["-v", f"{etc}:/etc/postfix"] if etc else ["--tmpfs", "/etc/postfix:size=1m,mode=755"]
+    args += ["-v", f"{etc}:/etc/postfix"] if etc else ["--tmpfs", TMPFS_ETC]
+    args += ["--pids-limit", pids, "--memory", memory, "--memory-swap", memory]
     args += ["--health-interval", "3s", "--health-retries", "2",
              "--health-start-period", "2s"]
     if dns:
@@ -414,6 +418,14 @@ def services_socket(*options, gid=CLIENTS_GID, **kw):
 
 def service_tcp(*options, ip=TRUSTED_CLIENT, **kw):
     return client(NET_SUBMIT, f"{ADDR[NET_SUBMIT]}:2525", *options, ip=ip, **kw)
+
+
+def hold(name, port, sender, *options):
+    """Starts a client that holds SESSIONS sessions in the middle of DATA until it gets a line."""
+    return subprocess.Popen(["docker", "run", "--rm", "-i", "--name", name, "--network", NET_EXT, "--ip", fresh_address(),
+                             "-v", f"{HERE}/hold.py:/hold.py:ro", PYTHON, "python3", "-I", "/hold.py", f"{ADDR[NET_EXT]}:{port}",
+                             str(SESSIONS), sender, BOB, *options],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
 def mailbox_text(user):
@@ -1661,6 +1673,95 @@ def t32(transport):
     expect(not complaints(logs(), EXPECTED_COMPLAINTS[t16]), "and none with the patterns of t16")
 
 
+HOLDERS = [f"nxt-hold-{number}" for number in range(6)]
+READY = 120  # seconds in which all sessions of all holders must be in the middle of DATA
+SESSIONS = 47  # of each of two clients: with the healthcheck just below the 100 processes of a listener
+
+
+def t33(transport):
+    """The limits of the README's example carry 282 sessions at once. With much lower ones Postfix does not start."""
+    readme = (IMAGE_DIR / "README.md").read_text()
+    example = re.search(r"^## Configuration$.*?^```yaml$\n(.*?)^```$", readme, re.M | re.S).group(1)  # the Compose service
+    found = re.findall(r"^    (\w+_limit): (\S+)", example, re.M)
+    expect(found == [("pids_limit", PIDS_LIMIT), ("mem_limit", MEMORY_LIMIT), ("memswap_limit", MEMORY_LIMIT)], f"the README has the limits of the tests {found}")
+    expect(re.search(rf'^    tmpfs: \["{re.escape(TMPFS_ETC)}"\]$', example, re.M), "and the options of the tmpfs")
+
+    def limits():
+        return sh("docker", "inspect", "-f", "{{.HostConfig.PidsLimit}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}", POSTFIX).stdout.strip()
+
+    restart_stack(transport)
+    expect(limits() == f"1024 {1536 << 20} {1536 << 20}", f"the container has them: {limits()}")
+    login = f"auth={ANN}:{LOGIN_PASSWORD}"
+    listeners = [(25, OUTSIDE, "tls=start"), (587, ANN, "tls=start", login), (465, ANN, "tls=wrap", login)] * 2
+    clients = [hold(name, port, *options) for name, (port, *options) in zip(HOLDERS, listeners)]
+    held, deadline = [], time.time() + READY
+    for client in clients:  # no client goes on before all are ready
+        ready, _, _ = select.select([client.stdout], [], [], max(0, deadline - time.time()))
+        held.append(client.stdout.readline().strip() if ready else "not ready")
+    for client in clients:  # all end their messages now, none waits for another's replies
+        try:
+            client.stdin.write("\n")
+            client.stdin.flush()
+        except BrokenPipeError:  # it has ended; what it printed shows why
+            pass
+    ended = []  # the replies to the end of each message
+    for name, client in zip(HOLDERS, clients):
+        try:
+            ended.append(client.communicate(timeout=300)[0].strip())
+        except subprocess.TimeoutExpired:  # its text would hold the command, with the password
+            client.kill()
+            ended.append(f"{name} did not end")
+    say("\n".join(f"    {listener[0]}: {first}, {last}" for listener, first, last in zip(listeners, held, ended)))
+    expect(set(held) == {f"held {{'354': {SESSIONS}}}"} and set(ended) == {f"end {{'250': {SESSIONS}}}"}, f"{6 * SESSIONS} sessions at once: all accepted")
+    expect(running(), "and Postfix runs on")
+    set_override()
+    got = exit_of(base_env(transport), pids="20")
+    expect(got == 2 and "failed to create new OS thread" in logs() and limits().startswith("20 "), f"control: 20 processes are too few to start: exit {got}")
+    got = exit_of(base_env(transport), memory="24m")
+    killed = sh("docker", "inspect", "-f", "{{.State.OOMKilled}}", POSTFIX).stdout.strip()
+    expect(got == 137 and killed == "true", f"control: 24 MB are too little to start: exit {got}, killed for memory: {killed}")
+
+
+QUEUE_VOLUMES = {"nxtest-queue": "/var/spool/postfix", "nxtest-data": "/var/lib/postfix"}
+
+
+def remove_queue_volumes():
+    sh("docker", "rm", "-f", "nxt-keep", check=False)
+    sh("docker", "volume", "rm", "-f", *QUEUE_VOLUMES, check=False)
+
+
+def t34(transport):
+    """With queue and data on noexec file systems mail flows, and a program written there does not run."""
+    def run_copied(directory):
+        """Copies a program there and starts it. Its exit code: 126 if it may not run."""
+        done = inside(f"/bin/busybox cp /bin/busybox {directory}/sh && {directory}/sh -c 'exit 7'; code=$?; /bin/busybox rm -f {directory}/sh; exit $code")
+        return done.returncode, done.stderr.strip()
+
+    def start_on(option):
+        """Starts Postfix with queue and data on new file systems that are mounted with this option."""
+        remove_postfix()
+        remove_queue_volumes()
+        for volume in QUEUE_VOLUMES:
+            sh("docker", "volume", "create", volume, "-o", "type=tmpfs", "-o", "device=tmpfs", "-o", f"o=size=64m,{option},nosuid,nodev")
+        # A tmpfs is empty again when nobody uses it, so one container keeps it.
+        sh("docker", "run", "-d", "--name", "nxt-keep", "--network", "none", "-v", "nxtest-queue:/base/queue", "-v", "nxtest-data:/base/data",
+           TOOLS_IMAGE, "sleep", "600")
+        sh("docker", "exec", "-i", "nxt-keep", "sh", "-s", "/base", stdin=(IMAGE_DIR / "prepare-host.sh").read_text())
+        # nocopy: otherwise Docker gives the volume the owner of the image's empty directory.
+        volumes = [arg for volume, path in QUEUE_VOLUMES.items() for arg in ("-v", f"{volume}:{path}:nocopy")]
+        restart_stack(transport, image=shell_image(), mounts=dict.fromkeys(QUEUE_VOLUMES.values()), extra=volumes)
+
+    start_on("noexec")
+    subject = "t34-noexec"
+    expect(internet(f"from={OUTSIDE}", f"to={ANN}", f"body={subject}").queued() and delivered(ANN, subject), "noexec: mail is delivered")
+    for directory in (*QUEUE_VOLUMES.values(), "/etc/postfix"):
+        code, error = run_copied(directory)
+        expect(code == 126 and "Permission denied" in error, f"a program copied to {directory} does not run: {code} {error[-80:]}")
+    start_on("exec")
+    for directory in QUEUE_VOLUMES.values():
+        expect(run_copied(directory)[0] == 7, f"control: without noexec it runs in {directory}")
+
+
 # How the complaints of one daemon begin; smtpd is also that of the submission ports and sockets.
 SMTPD = r"^postfix/([\w-]+/)?smtpd\[\d+\]: warning: "
 MASTER = r"^postfix/master\[\d+\]: warning: "
@@ -1707,7 +1808,7 @@ EXPECTED_COMPLAINTS = {
 ACCOUNT_TESTS = [t01, t06, t07, t08, t09, t10a, t12, t23]
 ONLY_FOR = {t30: ("mysql", "mariadb"), t31: ("sqlite",)}
 BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10a, t10, t11, t12]
-ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31, t32]
+ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31, t32, t33, t34]
 
 
 def plan_for(name):
@@ -1774,7 +1875,8 @@ def setup(fixtures=True):
 def teardown():
     logs()  # kept for the search for secrets
     sh("docker", "rm", "-f", POSTFIX, check=False)
-    sh("docker", "rm", "-f", "nxt-client", "nxt-export", check=False)
+    sh("docker", "rm", "-f", "nxt-client", "nxt-export", *HOLDERS, check=False)
+    remove_queue_volumes()
     compose("down", "-v", "--remove-orphans", check=False)
     if WORK.exists():
         sh("docker", "run", "--rm", "--network", "none", "-v", f"{HERE}:/t", BUSYBOX_FROM, "rm", "-rf", "/t/work", check=False)
