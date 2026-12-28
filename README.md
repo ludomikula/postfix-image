@@ -64,6 +64,34 @@ docker compose up -d
 
 The Compose file is in [Configuration](#configuration).
 
+Optionally, make the queue and data directories `noexec`, so that a program
+written there cannot be started from there. Compose cannot do this; it is a mount
+on the host:
+
+```
+# /etc/fstab
+/srv/mail/queue /srv/mail/queue none bind,noexec,nosuid,nodev 0 0
+/srv/mail/data  /srv/mail/data  none bind,noexec,nosuid,nodev 0 0
+```
+
+The lines alone do nothing yet, and a running container does not see a mount that
+is made later. To switch it on, for a new or an existing deployment:
+
+```sh
+docker compose rm -sf postfix &&
+  sudo mount /srv/mail/queue &&
+  sudo mount /srv/mail/data &&
+  docker compose up -d
+```
+
+If a mount fails, Postfix stays stopped and `mount` says why. Then check that both
+lines contain `noexec`; the command looks into the container from the host,
+because the image has no shell:
+
+```sh
+sudo grep -E ' /var/(spool|lib)/postfix ' "/proc/$(docker inspect -f '{{.State.Pid}}' "$(docker compose ps -q postfix)")/mounts"
+```
+
 ## Release schedule
 
 The workflow [`Release`](.github/workflows/release.yml) publishes linux/amd64
@@ -158,6 +186,8 @@ over UNIX sockets. Among other things it covers:
 - per database: account changes at run time; for the database servers an outage;
   for MySQL the server certificate and the handling of the password; for SQLite
   writes during lookups, journal modes and a replaced file;
+- 282 sessions at once on the three public ports, within the limits of the
+  Compose example;
 - every line of Postfix's log is checked: a warning that no test expects fails
   the run.
 
@@ -212,7 +242,10 @@ services:
     security_opt: ["no-new-privileges"]
     cap_drop: [ALL]
     cap_add: [SETUID, SETGID, DAC_OVERRIDE]
-    tmpfs: ["/etc/postfix:size=1m,mode=755"]
+    tmpfs: ["/etc/postfix:size=1m,mode=755,noexec,nosuid,nodev"]
+    pids_limit: 1024
+    mem_limit: 1536m
+    memswap_limit: 1536m              # no swap
     dns: [10.0.0.53]                  # your own resolver, needed for blocklists
     ports: ["25:25", "587:587", "465:465"]
     environment:
@@ -231,6 +264,19 @@ services:
 
 The TLS key and chain go into `/srv/mail/secrets/tls/chain.pem`. Every secret is
 mode 0600 (or 0400), owned by 10025, in directories that user can enter.
+
+The limits keep a flood of connections from taking the memory of the host. A
+listener takes 100 sessions at most, and a session needs 2 processes and about
+3 MB. Measured with 94 sessions on each: ports 25, 587 and 465 together need
+about 610 processes and 900 MB; with port 2525 and the services socket as well
+990 processes and 1.45 GB. With 47 sessions on the submission socket on top the
+process limit is reached. If you need all of them full, raise both limits, or lower the need with
+`default_process_limit` in an override. When a limit is reached, mail is delayed
+or a session breaks, and the log says
+`fork: Resource temporarily unavailable` (processes) or `killed by signal 9`
+(memory). If the container ends at start with code 137 and an empty log,
+`docker inspect -f '{{.State.OOMKilled}}' <container>` tells whether memory was
+the reason (`true`).
 
 Each database section below shows the lines that change, over a port and over a
 UNIX socket. All databases use the same four tables:
@@ -492,8 +538,8 @@ Publish 25, 587 and 465 only. Port numbers are not configurable.
 
 | Path in the container | Mount | Owner, mode on the host |
 |---|---|---|
-| `/var/spool/postfix` | read-write, persistent | root 0755, subdirectories from `prepare-host.sh` |
-| `/var/lib/postfix` | read-write | 10025, 0700 |
+| `/var/spool/postfix` | read-write, persistent, may be `noexec` | root 0755, subdirectories from `prepare-host.sh` |
+| `/var/lib/postfix` | read-write, may be `noexec` | 10025, 0700 |
 | `/etc/postfix` | tmpfs, 1 MB | written at every start |
 | `/run/secrets` | read-only | files owned by 10025, keys and passwords 0600 |
 | `/override` | read-only, optional | `main.cf`, `master.cf` |

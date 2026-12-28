@@ -74,6 +74,7 @@ Failures are `fail(ExitXxx, ...)` with the codes in `errors.go`. Messages must n
 - New variable: constant, `Settings` field, `allVariables()` and `loadSettings` in `settings.go`; `renderData` in `render.go` and the template; README table; unit and integration tests.
 - New socket or host directory: also `prepare-host.sh`, `layout` and its check in `checks.go`, group ids in the `Dockerfile` and `assemble.sh`.
 - A new executable or library in the image: also `EXECUTABLES` or `LIBRARIES` in `tests/run.py`, which test t25 compares with the image.
+- A limit of the container (processes, memory, the tmpfs options): in the README's Compose example and in `tests/run.py`; test t33 compares them.
 - A parameter that guards something: add it to the lists in `warnings.go`, which also decide what `postconf -x` is asked for.
 - The Alpine base and its packages follow the latest stable release and are not pinned. The other image digests stay pinned and are repeated in `Dockerfile`, `tests/run.py`, `tests/compose.yml`, `ci/sbom.sh` and this file.
 
