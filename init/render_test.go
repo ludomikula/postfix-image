@@ -90,6 +90,7 @@ func TestRender(t *testing.T) {
 			"smtpd_tls_protocols = >=TLSv1.2", "lmtp_tls_protocols = >=TLSv1.2", "virtual_alias_domains =\n",
 			`lmtp_delivery_status_filter = regexp:{ { /^5(\.4\.4 .*)/ 4$${1} } }`,
 			"smtp_delivery_status_filter = $lmtp_delivery_status_filter",
+			"\nenable_long_queue_ids = yes\n", "\nsmtpd_tls_loglevel = 1\n", "\nsmtp_tls_loglevel = 1\n", "\nlmtp_tls_loglevel = 1\n",
 		},
 		fileMaster: {
 			"[fd00::2]:2525 inet", "{ mynetworks = [fd00::20], 10.5.0.20 }", ".mail-submit = permit_mynetworks",
