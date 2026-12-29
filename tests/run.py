@@ -27,6 +27,7 @@ CERTS = WORK / "certs"
 
 IMAGE = "postfix-image:test"
 TOOLS_IMAGE = "postfix-image:tools"
+DOCKER_HOST = os.environ.get("DOCKER_HOST") or "unix:///var/run/docker.sock"
 PREBUILT = os.environ.get("NXT_PREBUILT") == "1"  # test IMAGE and TOOLS_IMAGE as they are
 PYTHON = "python:3.14.11-alpine3.25@sha256:9d944bbbe74e157fd2489f44c5217fdf29c5edde90a11f1a99626570ae0ce193"
 BUSYBOX_FROM = "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
@@ -1085,9 +1086,8 @@ def t19(_):
         (etc / name).write_text(inside(f"/bin/busybox cat /etc/postfix/{name}").stdout)
 
     def direct(extra):
-        as_root(f"chown {os.getuid()} /work/broken-etc/main.cf 2>/dev/null; true")
-        (etc / "main.cf").write_text(good + extra)
-        as_root("chown -R 0:0 /work/broken-etc")
+        (WORK / "broken-main.cf").write_text(good + extra)  # copied by root: with rootless Docker the ids differ
+        as_root("cp /work/broken-main.cf /work/broken-etc/main.cf && chown -R 0:0 /work/broken-etc && chmod 644 /work/broken-etc/main.cf")
         remove_postfix()
         # The same networks as at start: the configuration binds addresses on them.
         sh("docker", "create", "--name", POSTFIX, "--network", NET_INT, "--ip", ADDR[NET_INT], *run_args({}, etc=etc),
@@ -1375,10 +1375,12 @@ def t25(_):
 
 def t26(_):
     """Vulnerability scan with a database downloaded beforehand; critical and high findings fail unless accepted."""
+    if not DOCKER_HOST.startswith("unix://"):  # the scanner gets the socket, and where another host has it is not known
+        raise RuntimeError(f"the scan needs an engine on this host, not {DOCKER_HOST}")
     valid, expired = accepted_findings((HERE / "accepted-findings.json").read_text(), datetime.now(timezone.utc).date())
     cache = WORK / "trivy"
     cache.mkdir(exist_ok=True)
-    base = ["docker", "run", "--rm", "-v", f"{cache}:/root/.cache/trivy", "-v", "/var/run/docker.sock:/var/run/docker.sock"]
+    base = ["docker", "run", "--rm", "-v", f"{cache}:/root/.cache/trivy", "-v", f"{DOCKER_HOST.removeprefix('unix://')}:/var/run/docker.sock"]
     sh(*base, TRIVY, "image", "--download-db-only", "--quiet")
     scan = sh(*base, "--network", "none", TRIVY, "image", "--skip-db-update", "--list-all-pkgs", "--format", "json", "--quiet", IMAGE)
     import json
