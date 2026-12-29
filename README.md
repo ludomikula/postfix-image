@@ -806,6 +806,11 @@ newly accepted mail gets a long queue id that is not used again
 (`enable_long_queue_ids`), so one message can be followed through the log.
 Stopping cuts open sessions; accepted mail stays in the queue.
 
+A stop can end with `master_sigdeath: kill process group: Permission denied` and
+exit code 1. `master` is the first process of the container, so it signals every
+process in it, and AppArmor can refuse one that does not carry the container's
+label. The container stops all the same.
+
 ## Limits
 
 - Postfix's own bounces are not handed to the milter and are not signed.

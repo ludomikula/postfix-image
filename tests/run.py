@@ -1837,6 +1837,8 @@ EXPECTED_COMPLAINTS = {
     t15: (OLD_TLS, r"^postfix/smtp\[\d+\]: warning: TLS library problem: .*alert protocol version"),  # a server with TLS 1.1
     t16: (RATE_LIMIT, r"^postfix/(cleanup|smtpd)\[\d+\]: warning: \w+: queue file size limit exceeded",
           r"^postfix/cleanup\[\d+\]: warning: mail_stream_cleanup: close error"),
+    # A stop while the container holds a process with another AppArmor label.
+    t17: (r"^postfix/master\[1\]: fatal: master_sigdeath: kill process group: Permission denied$",),
     t20: (OLD_TLS,),
     t22: (SMTPD + r"SASL: Connect to Dovecot auth socket 'inet:peers:9999' failed: Connection refused",  # smtpd that dies
           *LOGIN_SERVER_GONE[1:],  # at connect
