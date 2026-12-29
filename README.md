@@ -18,6 +18,7 @@ A hardened Postfix on `scratch`, published as
 - [Environment variables](#environment-variables)
 - [Startup checks and health checks](#startup-checks-and-health-checks)
 - [Ports, sockets and mounts](#ports-sockets-and-mounts)
+- [Rootless Docker](#rootless-docker)
 - [Overrides](#overrides)
 - [DNS records and blocklists](#dns-records-and-blocklists)
 - [Operation](#operation)
@@ -54,6 +55,9 @@ A default start needs:
 | secrets | the TLS key and chain, and the database password file (none for SQLite) |
 | resolver | your own, private, set with `dns:`, because blocklists are on |
 | host directories | created once by `prepare-host.sh` |
+
+With [rootless Docker](#rootless-docker), do the three steps there first. They
+replace `sudo ./prepare-host.sh /srv/mail` below.
 
 ```sh
 docker pull ludomikula/postfix
@@ -176,9 +180,12 @@ over UNIX sockets. Among other things it covers:
 Where a protection is tested, a control usually removes it and expects the
 opposite result, so that a test that cannot fail is noticed.
 
-**Not tested:** the client address seen through a published port, real blocklists
-and certificates, IPv6 to the internet, rootless Docker, other versions of the
-database servers, and arm64.
+The whole suite also passed on rootless Docker 29.10.1, run by hand with
+[`tests/rootless.sh`](tests/rootless.sh); it is not part of a release.
+
+**Not tested:** the address of a client on another machine, seen through a
+published port, real blocklists and certificates, IPv6 to the internet, other
+versions of the database servers, and arm64.
 
 ## Image internals
 
@@ -555,6 +562,93 @@ format (names and values ended by a zero byte) and the connection closes. Nothin
 it sends is read. The listing holds **sender and recipient addresses**, no message
 text. Each request opens every queue file, so ask every 30 to 60 seconds.
 
+## Rootless Docker
+
+The Docker engine can run as an ordinary user
+([Docker's guide](https://docs.docker.com/engine/security/rootless/)). Whoever
+breaks out of the container is then that user and not root. The image and the
+Compose example stay as they are; the host needs three steps. Run the commands
+without `sudo` as the user of the engine.
+
+**1. Keep the client addresses.** Without this, every client looks like Docker's
+own gateway. Nothing fails visibly, but all clients share one rate limit,
+blocklists find nobody, and the milter judges the wrong address. In
+`~/.config/docker/daemon.json`:
+
+```json
+{"userland-proxy": false}
+```
+
+Then `systemctl --user restart docker`. It needs RootlessKit 3.0 or later
+(`rootlesskit --version`). If Docker then complains about bridge filtering, load
+the kernel module `br_netfilter`.
+
+**Check it once Postfix runs:** connect to port 25 from another machine and
+compare the address in the log with that machine's. `127.0.0.1` is the healthcheck.
+
+```sh
+docker compose logs postfix | grep 'CONNECT from'
+```
+
+A client whose address lies in one of this Docker's own networks, such as
+`172.17.0.0/16`, shows as the gateway even so.
+
+**2. Allow the ports.** An ordinary user may not open ports below 1024. This allows
+25 and above to **every** user of the host:
+
+```sh
+echo 'net.ipv4.ip_unprivileged_port_start=25' | sudo tee /etc/sysctl.d/90-mail-ports.conf
+sudo sysctl --system
+```
+
+**3. Create the directories in a container.** This replaces
+`sudo ./prepare-host.sh /srv/mail`: user ids in the container are other ids on the
+host, and only Docker knows which.
+
+```sh
+sudo install -d -o "$USER" /srv/mail
+docker run --rm --network none -v /srv/mail:/m -v "$PWD/prepare-host.sh:/p.sh:ro" alpine sh /p.sh /m
+(umask 077 && mkdir -p /srv/mail/secrets/tls)
+```
+
+Put the secrets there:
+
+- key and chain: `/srv/mail/secrets/tls/chain.pem`
+- database password: `/srv/mail/secrets/pgpass` for PostgreSQL,
+  `/srv/mail/secrets/mysql-password` for MySQL and MariaDB, none for SQLite
+- a private CA or a relay password, if you use one: directly in
+  `/srv/mail/secrets`
+
+Then hand them over:
+
+```sh
+docker run --rm --network none -v /srv/mail/secrets:/s alpine sh -c 'chown -R 10025 /s && chmod -R u=rwX,go= /s'
+```
+
+They now belong to an id that is not yours. To replace the certificate with a new
+`chain.pem`:
+
+```sh
+docker run --rm --network none -v /srv/mail/secrets:/s --mount "type=bind,src=$PWD/chain.pem,dst=/new,readonly" alpine \
+  sh -c 't=$(mktemp -p /s/tls) && trap "rm -f $t" EXIT && cat /new > $t && chown 10025 $t && mv $t /s/tls/chain.pem' &&
+  docker compose kill -s HUP postfix
+```
+
+**Also:**
+
+- The limits of the Compose example need cgroup v2 and systemd, or Docker ignores
+  them. `docker info --format '{{.CgroupDriver}} {{.CgroupVersion}}'` must print
+  `systemd 2`.
+- Other user ids for the peers are passed with `-e`, for example `-e LMTP_UID=1001`
+  before `alpine` in the command that runs `prepare-host.sh`.
+- Run all peers in the same engine. Shared sockets and the groups 10030 to 10032
+  work as described, because all ids shift alike.
+- To start at boot: `systemctl --user enable docker` and
+  `sudo loginctl enable-linger "$USER"`.
+- Docker's AppArmor profile does not apply to rootless containers.
+- Not tested: moving a running deployment here from normal Docker.
+- Not tested: normal Docker with `userns-remap`.
+
 ## Overrides
 
 What the variables do not cover is set in two files, mounted read-only:
@@ -718,6 +812,7 @@ Stopping cuts open sessions; accepted mail stays in the queue.
 docker pull alpine:latest && docker build --no-cache-filter builder -t postfix-image .
 tests/run.sh                          # the whole suite, PostgreSQL
 NXT_DATABASE=sqlite tests/run.sh      # account tests: mysql, mariadb, sqlite
+tests/rootless.sh                     # the suite on a rootless Docker of its own
 python3 ci/test_release.py && python3 ci/test_scripts.py
 python3 tests/test_findings.py
 ```
