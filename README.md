@@ -164,6 +164,8 @@ over UNIX sockets. Among other things it covers:
 - login with a password and with OAuth tokens, and who may use which sender;
 - refusal to relay, TLS 1.2 as a floor, no login without TLS, rate and size
   limits, SMTP smuggling;
+- outbound DANE against signed zones: a matching record, a wrong one, none, and a
+  signature that does not validate;
 - every peer stopped in turn (mail is deferred, not lost) and the queue across
   restarts;
 - one case for every exit code, and overrides that weaken a protection;
@@ -469,6 +471,17 @@ refused in every value.
 | `POSTFIX_MESSAGE_SIZE_LIMIT` | `26214400` | bytes |
 | `POSTFIX_RATE_CONN_PER_MIN`, `_MSG_`, `_RCPT_`, `_AUTH_` | `30`, `60`, `120`, `10` | per client address |
 | `POSTFIX_INET_PROTOCOLS` | `ipv4` | `ipv4`, `ipv6`, both, or `all` |
+| `POSTFIX_DANE` | `off` | `on` checks outbound TLS against TLSA records; see below |
+
+With `POSTFIX_DANE: "on"` a mail server (MX host) with at least one usable,
+DNSSEC-validated TLSA record gets mail only over TLS with a matching certificate;
+otherwise the mail is not sent to it. If none of its validated records is usable,
+mail goes over TLS without a certificate check. Servers without such records are
+used as before, also when another server of the same domain has them. The resolver given with
+`dns:` must validate DNSSEC, and the way to it must be trusted, because Postfix believes its
+answer. With a resolver that does not validate, mail goes out without these
+checks, and Postfix may log `DNSSEC validation may be unavailable`. A broken
+signature keeps mail deferred. It cannot be combined with `POSTFIX_RELAYHOST`.
 
 ## Startup checks and health checks
 
@@ -795,7 +808,6 @@ Stopping cuts open sessions; accepted mail stays in the queue.
 - A misspelt word in a restriction list or a broken lookup table shows on first
   use as `451`, not at start.
 - Postfix creates its sockets as 0666. The directory is the access control.
-- Outbound DANE is not offered (unverified on musl).
 - Socket clients have no address, so no rate limits apply to them.
 - After a database outage, recipients can get `451` for up to 60 more seconds,
   until Postfix connects again. A sender and recipient pair that was first seen

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,13 @@ func TestStricter(t *testing.T) {
 		{"smtpd_tls_security_level", "encrypt", "may", false},
 		{"smtp_tls_security_level", "may", "verify", true},
 		{"smtp_tls_security_level", "verify", "encrypt", false},
+		{"smtp_tls_security_level", "dane", "dane-only", true},
+		{"smtp_tls_security_level", "dane", "may", false},
+		{"smtp_tls_security_level", "dane", "secure", false},
+		{"smtp_tls_security_level", "dane", "encrypt", false},
+		{"smtp_dns_support_level", "", "dnssec", true},
+		{"smtp_dns_support_level", "dnssec", "enabled", false},
+		{"smtp_dns_support_level", "dnssec", "", false},
 		{"milter_default_action", "tempfail", "reject", true},
 		{"milter_default_action", "tempfail", "accept", false},
 		{"disable_vrfy_command", "yes", "no", false},
@@ -87,5 +95,23 @@ func TestWarnings(t *testing.T) {
 	want := []string{"content_filter changed by override, effect not checked", "transport_maps changed by override, effect not checked"}
 	if !slices.Equal(u, want) {
 		t.Fatalf("%v", u)
+	}
+}
+
+// The warnings about DANE need the two parameters in the list that is read back.
+func TestWarningsWithDANE(t *testing.T) {
+	smtp := service{name: "smtp", typ: "unix", command: "smtp"}
+	base := effective{services: []service{smtp}, main: map[string]string{"smtp_tls_security_level": "dane", "smtp_dns_support_level": "dnssec"}}
+	for name, value := range map[string]string{"smtp_dns_support_level": "enabled", "smtp_tls_security_level": "secure"} {
+		if !slices.Contains(wantedParameters(), name) {
+			t.Fatalf("%s is not read back", name)
+		}
+		got := effective{services: []service{smtp}, main: maps.Clone(base.main)}
+		got.main[name] = value
+		w := protectionWarnings(base, got)
+		t.Logf("%s = %s: %v", name, value, w)
+		if len(w) != 1 || !strings.Contains(w[0], name+" may weaken TLS") {
+			t.Errorf("%s = %s: %v", name, value, w)
+		}
 	}
 }

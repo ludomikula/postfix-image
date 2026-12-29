@@ -126,6 +126,20 @@ func TestRender(t *testing.T) {
 	if !strings.Contains(files[fileMain], "smtp_tls_security_level = may") {
 		t.Error("direct delivery uses opportunistic TLS")
 	}
+	if strings.Contains(files[fileMain], "smtp_dns_support_level") {
+		t.Error("DNSSEC lookups are not asked for by default")
+	}
+	withDANE := baseEnv()
+	withDANE[envDANE] = "on"
+	dane, err := loadSettings(lookupIn(withDANE))
+	requireCode(t, err, ExitOK)
+	files, err = renderAll(dane, defaultLayout(), "/etc/postfix", overrides{})
+	requireCode(t, err, ExitOK)
+	for _, w := range []string{"\nsmtp_tls_security_level = dane\n", "\nsmtp_dns_support_level = dnssec\n"} {
+		if !strings.Contains(files[fileMain], w) {
+			t.Errorf("main.cf misses %q", w)
+		}
+	}
 	if _, err := expand("missing", renderData{}); exitCode(err) != ExitRuntimeLayout {
 		t.Fatal("a missing template must be reported")
 	}

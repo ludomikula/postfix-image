@@ -68,7 +68,13 @@ smtp_tls_security_level = {{.S.RelayTLSLevel}}
 smtp_delivery_status_filter = $lmtp_delivery_status_filter
 {{- else}}
 relayhost =
+{{- if .S.DANE}}
+# The resolver must validate DNSSEC, or no TLSA record counts.
+smtp_tls_security_level = dane
+smtp_dns_support_level = dnssec
+{{- else}}
 smtp_tls_security_level = may
+{{- end}}
 {{- end}}
 {{- if .S.RelayPassword}}
 smtp_sasl_auth_enable = yes

@@ -41,6 +41,7 @@ const (
 	envRateRcpt         = "POSTFIX_RATE_RCPT_PER_MIN"
 	envRateAuth         = "POSTFIX_RATE_AUTH_PER_MIN"
 	envInetProtocols    = "POSTFIX_INET_PROTOCOLS"
+	envDANE             = "POSTFIX_DANE"
 )
 
 // Defaults.
@@ -94,6 +95,7 @@ type Settings struct {
 	RateRcpt         int
 	RateAuth         int
 	InetProtocols    []string
+	DANE             bool // outbound mail is checked against TLSA records
 }
 
 // relayCA is the CA file that has to be readable: the default bundle matters only
@@ -164,6 +166,7 @@ func loadSettings(lookup LookupEnv) (*Settings, error) {
 		{envSubmissionSocket, switchOff, &s.SubmissionSocket},
 		{envServiceSocket, switchOff, &s.ServiceSocket},
 		{envStatsSocket, switchOff, &s.StatsSocket},
+		{envDANE, switchOff, &s.DANE},
 	}
 	for _, sw := range switches {
 		switch withDefault(sw.name, sw.def) {
@@ -203,6 +206,11 @@ func loadSettings(lookup LookupEnv) (*Settings, error) {
 	s.Relayhost = get(envRelayhost)
 	if s.Relayhost != "" && !validRelayhost(s.Relayhost) {
 		return nil, fail(ExitInvalidValue, "%s: must be [host]:port or host:port", envRelayhost)
+	}
+	// With a relay the level dane would replace the relay's certificate check, and
+	// would leave a relay without TLSA records unchecked.
+	if s.DANE && s.Relayhost != "" {
+		return nil, fail(ExitInvalidValue, "%s: cannot be on with %s", envDANE, envRelayhost)
 	}
 	s.RelayTLSLevel = withDefault(envRelayTLSLevel, defaultRelayTLSLevel)
 	if s.RelayTLSLevel != "verify" && s.RelayTLSLevel != "secure" {
@@ -281,7 +289,7 @@ func allVariables() []string {
 		envSASLTarget, envPolicyTarget, envSubmissionSocket, envServiceSocket, envStatsSocket, envServiceAddr,
 		envServiceClients, envServiceNetwork, envRelayhost, envRelayTLSLevel, envRelayPassword, envRelayCA,
 		envTLSChain, envDNSBLSites, envDNSBLThreshold, envAccessFile, envQueueLifetime, envSizeLimit,
-		envRateConn, envRateMsg, envRateRcpt, envRateAuth, envInetProtocols}
+		envRateConn, envRateMsg, envRateRcpt, envRateAuth, envInetProtocols, envDANE}
 }
 
 // loadServiceGroup reads the three variables of the trusted listener. All or none.

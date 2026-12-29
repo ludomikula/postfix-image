@@ -30,6 +30,9 @@ func TestLoadSettings(t *testing.T) {
 		{"relay", map[string]string{envRelayhost: "[relay.example.test]:587", envRelayTLSLevel: "secure", envRelayPassword: "/run/secrets/relay"}, ExitOK},
 		{"relay without port", map[string]string{envRelayhost: "relay.example.test"}, ExitInvalidValue},
 		{"relay password without relay", map[string]string{envRelayPassword: "/run/secrets/relay"}, ExitMissingVariable},
+		{"dane", map[string]string{envDANE: "on"}, ExitOK},
+		{"dane is a switch", map[string]string{envDANE: "yes"}, ExitInvalidValue},
+		{"dane with a relay", map[string]string{envDANE: "on", envRelayhost: "[relay.example.test]:587"}, ExitInvalidValue},
 		{"unsafe relay level", map[string]string{envRelayTLSLevel: "encrypt"}, ExitInvalidValue},
 		{"relative file", map[string]string{envTLSChain: "chain.pem"}, ExitInvalidValue},
 		{"bad blocklist", map[string]string{envDNSBLSites: "zen;rm"}, ExitInvalidValue},
@@ -71,7 +74,7 @@ func TestLoadSettingsDefaultsAndEmptyBlocklists(t *testing.T) {
 	if len(s.DNSBLSites) != 0 {
 		t.Fatalf("an empty list must disable the blocklists: %v", s.DNSBLSites)
 	}
-	if !slices.Contains(allVariables(), envDNSBLSites) || len(allVariables()) != 29 {
+	if !slices.Contains(allVariables(), envDNSBLSites) || len(allVariables()) != 30 {
 		t.Fatalf("variable list: %d", len(allVariables()))
 	}
 }

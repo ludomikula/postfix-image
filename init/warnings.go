@@ -36,7 +36,7 @@ var serverProtective = []protective{
 
 // Parameters checked on every service that sends mail.
 var clientProtective = []protective{
-	{"smtp_tls_security_level", guardTLS}, {"smtp_tls_protocols", guardTLS}, {"smtp_tls_mandatory_protocols", guardTLS},
+	{"smtp_tls_security_level", guardTLS}, {"smtp_dns_support_level", guardTLS}, {"smtp_tls_protocols", guardTLS}, {"smtp_tls_mandatory_protocols", guardTLS},
 	{"lmtp_tls_protocols", guardTLS}, {"lmtp_tls_mandatory_protocols", guardTLS},
 	{"smtp_sasl_security_options", guardTLS}, {"smtp_sasl_tls_security_options", guardTLS},
 	{"smtp_sasl_tls_verified_security_options", guardTLS},
@@ -83,7 +83,12 @@ func stricter(name, base, value string) bool {
 	case name == "smtpd_tls_security_level":
 		return value == "encrypt"
 	case name == "smtp_tls_security_level":
+		if base == "dane" { // secure would trust a certificate authority instead of the TLSA record
+			return value == "dane-only"
+		}
 		return value == "secure" || (base == "may" && (value == "encrypt" || value == "verify" || value == "dane-only"))
+	case name == "smtp_dns_support_level":
+		return value == "dnssec"
 	case name == "milter_default_action":
 		return value == "reject"
 	case name == "smtpd_tls_auth_only", name == "disable_vrfy_command", name == "smtpd_forbid_unauth_pipelining", name == "smtpd_reject_unlisted_recipient":
