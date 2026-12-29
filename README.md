@@ -267,7 +267,8 @@ or a session breaks, and the log says
 `fork: Resource temporarily unavailable` (processes) or `killed by signal 9`
 (memory). If the container ends at start with code 137 and an empty log,
 `docker inspect -f '{{.State.OOMKilled}}' <container>` tells whether memory was
-the reason (`true`).
+the reason (`true`). Docker sometimes misses the kill, so `false` does not rule
+memory out.
 
 Each database section below shows the lines that change, over a port and over a
 UNIX socket. All databases use the same four tables:
