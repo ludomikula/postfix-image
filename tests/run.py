@@ -40,6 +40,7 @@ GATEWAY_SUBMIT = "10.231.62.1"
 TRUSTED_CLIENT = "10.231.62.20"
 UNTRUSTED_CLIENT = "10.231.62.21"
 DNS_ADDR = "10.231.61.53"
+DANE_ADDR = "10.231.61.54"  # compose.yml: the resolver of t35
 NET_PUB, PUB_ADDR, PUB_DNS = "nxtest-pub", "203.0.113.10", "203.0.113.53"
 SHELL_IMAGE = "postfix-image:busybox"
 
@@ -1769,6 +1770,41 @@ def t34(transport):
         expect(run_copied(directory)[0] == 7, f"control: without noexec it runs in {directory}")
 
 
+def t35(transport):
+    """With POSTFIX_DANE=on mail reaches only a server that matches its signed TLSA record."""
+    domains = ("good.dane.test", "plain.dane.test", "unusable.dane.test", "bad.dane.test", "good.bogus.test")
+
+    def status(address):
+        return next((line for line in logs().splitlines() if f"to=<{address}>" in line and "status=" in line), "")
+
+    def deliver(run, **env):
+        restart_stack(transport, env={"POSTFIX_DNSBL_SITES": "", **env}, dns=DANE_ADDR)
+        to = {domain: f"{run}@{domain}" for domain in domains}
+        d = submit(587, ANN, f"from={ANN}", "to=" + ",".join(to.values()), f"body=t35-{run}")
+        expect(d.queued(), f"{run}: accepted and queued")
+        expect(wait_for(lambda: all(status(address) for address in to.values())), f"{run}: every recipient has a result")
+        got = {domain: status(address) for domain, address in to.items()}
+        say("\n".join("    " + line.partition("postfix/")[2][:200] for line in got.values()))
+        return got
+
+    def asked(*options):
+        return compose("exec", "-T", "dane", "drill", *options, "@127.0.0.1", "good.bogus.test", "MX").stdout
+
+    expect("rcode: SERVFAIL" in asked() and "rcode: NOERROR" in asked("-o", "CD") and "mx-good.bogus.test." in asked("-o", "CD"),
+           "the bogus record is there, and only validation refuses it")
+    got = deliver("on", POSTFIX_DANE="on")
+    expect("tls=dane," in got["good.dane.test"] and "status=sent" in got["good.dane.test"], "a matching TLSA record: verified and sent")
+    expect("tls=may," in got["plain.dane.test"] and "status=sent" in got["plain.dane.test"], "no TLSA record: opportunistic TLS as without DANE")
+    unusable = got["unusable.dane.test"]
+    expect("tls=encrypt," in unusable and "status=sent" in unusable, "only unusable TLSA records: TLS without a certificate check")
+    expect("status=deferred (Server certificate not verified)" in got["bad.dane.test"], "a wrong TLSA record: deferred")
+    bogus = got["good.bogus.test"]
+    expect("status=deferred" in bogus and "Name service error" in bogus, "a signature that does not validate: deferred")
+    got = deliver("off")
+    expect(all("tls=may," in got[d] and "status=sent" in got[d] for d in domains if d != "good.bogus.test"),
+           "control: without DANE the wrong record does not count")
+
+
 # How the complaints of one daemon begin; smtpd is also that of the submission ports and sockets.
 SMTPD = r"^postfix/([\w-]+/)?smtpd\[\d+\]: warning: "
 MASTER = r"^postfix/master\[\d+\]: warning: "
@@ -1811,11 +1847,13 @@ EXPECTED_COMPLAINTS = {
           MASTER + r"(process )?/usr/libexec/postfix/proxymap(: bad command startup -- throttling| pid \d+ exit status 1)$",
           r"^postfix/trivial-rewrite\[\d+\]: warning: dict_proxy_lookup: service proxymap: Application error"),
     t32: (RATE_LIMIT,),
+    t35: (r"^postfix/smtp\[\d+\]: warning: _25\._tcp\.mx-unusable\.dane\.test unsupported TLSA certificate usage: ",),
 }
+
 ACCOUNT_TESTS = [t01, t06, t07, t08, t09, t10a, t12, t23]
 ONLY_FOR = {t30: ("mysql", "mariadb"), t31: ("sqlite",)}
 BOTH_TRANSPORTS = [t01, t02, t03, t04, t05, t06, t07, t07a, t08, t09, t10a, t10, t11, t12]
-ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31, t32, t33, t34]
+ONCE = [t13, t14, t15, t16, t17, t18, t19, t19a, t20, t21, t22, t23, t24, t25, t26, t28, t29, t30, t31, t32, t33, t34, t35]
 
 
 def plan_for(name):
@@ -1835,7 +1873,7 @@ def image_id(name):
     return sh("docker", "image", "inspect", "-f", "{{.Id}}", name).stdout.strip()
 
 
-def setup(fixtures=True):
+def setup(fixtures=True, wanted=()):
     """Builds the images and, with fixtures, prepares host directories, secrets and the peers."""
     say("== setup")
     if not PREBUILT:
@@ -1875,6 +1913,8 @@ def setup(fixtures=True):
     services = ["dovecot", "peers", "dns", "dns-public", database().service]
     if DATABASE == "postgresql":
         services += ["mysql", "ldap"]  # lookup tables of t28
+        if not wanted or t35.__name__ in wanted:
+            services.append("dane")  # its resolver
     compose("up", "-d", "--wait", *services)
     time.sleep(10)
 
@@ -1909,7 +1949,7 @@ def main():
         say(f"not run for {DATABASE}: {', '.join(missing)}")
         return 1
     started, spent = time.time(), {}
-    setup(fixtures=wanted != [t26.__name__])  # the scan needs only the image
+    setup(fixtures=wanted != [t26.__name__], wanted=wanted)  # the scan needs only the image
     try:
         for test, transport in plan:
             if wanted and test.__name__ not in wanted:

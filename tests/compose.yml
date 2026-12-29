@@ -68,6 +68,16 @@ services:
     volumes: ["./dns:/zones:ro"]
     networks:
       pub: {ipv4_address: 203.0.113.53}
+  dane:         # validating resolver, signed zones and a mail server, only for the DANE test
+    build: ./dane
+    image: nxtest-dane
+    volumes: ["./dane:/dane:ro", "./peers:/peers:ro"]
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 53 && nc -z 127.0.0.1 25"]
+      interval: 1s
+      retries: 30
+    networks:
+      int: {ipv4_address: 10.231.61.54}
   mysql:
     image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea   # 8.4
     environment:
