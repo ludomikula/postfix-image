@@ -98,7 +98,7 @@ def published_tags(repository, get=fetch):
     invalid = sorted(n for n, d in tags.items() if not isinstance(d, str) or not DIGEST.fullmatch(d))
     if invalid:
         raise ReleaseError(f"tags without a valid digest: {invalid}")
-    if len(tags) != count:
+    if len(tags) < count:  # more is no gap: Docker Hub's count lags behind a push
         raise ReleaseError(f"incomplete tag list: {len(tags)} of {count}")
     return tags
 

@@ -92,6 +92,10 @@ class Published(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "incomplete"):
             self.pages({"results": [], "next": None, "count": 1})
 
+    def test_count_that_lags_behind_a_push(self):
+        page = {"results": [{"name": "a", "digest": OLD}, {"name": "b", "digest": NEW}], "next": None, "count": 1}
+        self.assertEqual(self.pages(page), {"a": OLD, "b": NEW})
+
     def test_tag_without_digest(self):
         for digest in (None, "", 1, "sha256:", "sha256:" + "a" * 63, "sha256:" + "G" * 64):
             with self.assertRaisesRegex(release.ReleaseError, "digest"):
