@@ -181,11 +181,13 @@ Where a protection is tested, a control usually removes it and expects the
 opposite result, so that a test that cannot fail is noticed.
 
 The whole suite also passed on rootless Docker 29.10.1, run by hand with
-[`tests/rootless.sh`](tests/rootless.sh); it is not part of a release.
+[`tests/rootless.sh`](tests/rootless.sh); it is not part of a release. There,
+with the userland proxy off, a client on another machine of the local network also
+kept its address through a published port (checked by hand).
 
-**Not tested:** the address of a client on another machine, seen through a
-published port, real blocklists and certificates, IPv6 to the internet, other
-versions of the database servers, and arm64.
+**Not tested:** the address of a client from the internet, or of one on another
+machine with normal Docker, real blocklists and certificates, IPv6 to the
+internet, other versions of the database servers, and arm64.
 
 ## Image internals
 
