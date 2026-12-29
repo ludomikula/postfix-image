@@ -98,6 +98,7 @@ LONG_LOG_NAME = 5000  # far longer than any real log name
 HUNG = "neither started nor exited"
 CAPABILITIES = ["SETUID", "SETGID", "DAC_OVERRIDE"]
 PIDS_LIMIT, MEMORY_LIMIT = "1024", "1536m"  # as in the README's Compose example; t33 compares them
+OOM_ATTEMPTS = 3  # Docker can report a container killed for memory without saying so
 TMPFS_ETC = "/etc/postfix:size=1m,mode=755,noexec,nosuid,nodev"
 
 # A complaint of Postfix itself, under any syslog_name. Text that a server or client sent is not at this place in the
@@ -1719,8 +1720,12 @@ def t33(transport):
     set_override()
     got = exit_of(base_env(transport), pids="20")
     expect(got == 2 and "failed to create new OS thread" in logs() and limits().startswith("20 "), f"control: 20 processes are too few to start: exit {got}")
-    got = exit_of(base_env(transport), memory="24m")
-    killed = sh("docker", "inspect", "-f", "{{.State.OOMKilled}}", POSTFIX).stdout.strip()
+    for attempt in range(1, OOM_ATTEMPTS + 1):
+        got = exit_of(base_env(transport), memory="24m")
+        killed = sh("docker", "inspect", "-f", "{{.State.OOMKilled}}", POSTFIX).stdout.strip()
+        say(f"    start {attempt} with 24 MB: exit {got}, OOMKilled {killed}")
+        if got != 137 or killed == "true":
+            break
     expect(got == 137 and killed == "true", f"control: 24 MB are too little to start: exit {got}, killed for memory: {killed}")
 
 
