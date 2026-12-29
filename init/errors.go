@@ -20,15 +20,30 @@ const (
 )
 
 // initError carries the exit code together with the message.
+// path is what the message is about, if that is a file or directory.
 type initError struct {
 	code int
 	msg  string
+	path string
 }
 
 func (e *initError) Error() string { return e.msg }
 
 func fail(code int, format string, args ...any) error {
 	return &initError{code: code, msg: fmt.Sprintf(format, args...)}
+}
+
+// failAt is fail for a message about a path, whose owner explainOwner looks at.
+func failAt(code int, path, format string, args ...any) error {
+	return &initError{code: code, msg: fmt.Sprintf(format, args...), path: path}
+}
+
+// pathOf returns the path that err is about, or nothing.
+func pathOf(err error) string {
+	if e, ok := err.(*initError); ok {
+		return e.path
+	}
+	return ""
 }
 
 // exitCode returns the code to leave with for err. An error without a code is a

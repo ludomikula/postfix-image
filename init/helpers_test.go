@@ -105,7 +105,7 @@ func testLayout(t *testing.T) layout {
 		configDir: root + "/etc", overrideDir: root + "/override", secretsDir: root + "/secrets",
 		queueDir: root + "/queue", dataDir: root + "/data", daemonDir: root + "/daemons",
 		postconf: "postconf", resolvConf: root + "/resolv.conf",
-		rootUID: uid, postfixUID: uid, postfixGID: gid, postdropGID: gid, clientsGID: gid, submissionGID: gid, statsGID: gid,
+		rootUID: uid, postfixUID: uid, postfixGID: gid, postdropGID: gid, clientsGID: gid, submissionGID: gid, statsGID: gid, unmappedID: anyID - 1,
 	}
 	mkdir(t, l.queueDir, 0o755)
 	for _, d := range privateQueues {
@@ -225,6 +225,7 @@ func testSystem(t *testing.T, env map[string]string) (system, *fakePostfix, *byt
 	return system{
 		layout: l, lookup: lookupIn(env), run: f.run, out: out, now: time.Now,
 		onTmpfs:  func(string) bool { return true },
+		remapped: func() bool { return false },
 		listen:   func(string, string) (net.Listener, error) { return nopListener{}, nil },
 		prefixes: func() ([]netip.Prefix, error) { return []netip.Prefix{netip.MustParsePrefix("10.5.0.2/24")}, nil },
 	}, f, out

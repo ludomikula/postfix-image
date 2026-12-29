@@ -21,7 +21,7 @@ type layout struct {
 	configDir, overrideDir, secretsDir, queueDir, dataDir, daemonDir string
 	postconf, resolvConf                                             string
 	rootUID, postfixUID, postfixGID, postdropGID, clientsGID         int
-	submissionGID, statsGID                                          int
+	submissionGID, statsGID, unmappedID                              int
 }
 
 func defaultLayout() layout {
@@ -30,6 +30,8 @@ func defaultLayout() layout {
 		queueDir: "/var/spool/postfix", dataDir: "/var/lib/postfix", daemonDir: "/usr/libexec/postfix",
 		postconf: "/usr/sbin/postconf", resolvConf: "/etc/resolv.conf",
 		rootUID: 0, postfixUID: 10025, postfixGID: 10025, postdropGID: 10026, clientsGID: 10030, submissionGID: 10031, statsGID: 10032,
+		// What the kernel shows for an id that the user namespace does not know.
+		unmappedID: 65534,
 	}
 }
 
@@ -76,11 +78,11 @@ func ownerOf(info os.FileInfo) (uid, gid int) {
 func checkDir(path string, uid, gid int, required, forbidden os.FileMode) error {
 	info, err := os.Stat(path)
 	if err != nil || !info.IsDir() {
-		return fail(ExitRuntimeLayout, "directory %s is missing (run prepare-host.sh)", path)
+		return failAt(ExitRuntimeLayout, path, "directory %s is missing (run prepare-host.sh)", path)
 	}
 	u, g := ownerOf(info)
 	if (uid != anyID && u != uid) || (gid != anyID && g != gid) {
-		return fail(ExitRuntimeLayout, "directory %s has owner %d:%d, expected %d:%d (-1 means any)", path, u, g, uid, gid)
+		return failAt(ExitRuntimeLayout, path, "directory %s has owner %d:%d, expected %d:%d (-1 means any)", path, u, g, uid, gid)
 	}
 	if info.Mode().Perm()&forbidden != 0 {
 		return fail(ExitRuntimeLayout, "directory %s has mode %04o, which gives too much access", path, info.Mode().Perm())
@@ -145,6 +147,42 @@ func checkLayout(s *Settings, l layout) error {
 	return nil
 }
 
+// remapped says whether this container runs in a user namespace that knows only
+// some of the host's ids: rootless Docker, or a Docker with userns-remap. uidMap is
+// /proc/self/uid_map.
+func remapped(uidMap string) bool {
+	b, err := os.ReadFile(uidMap)
+	return err == nil && !slices.Equal(strings.Fields(string(b)), []string{"0", "0", "4294967295"})
+}
+
+// unknownID says whether the owner or the group is the id that stands for the unmapped ones.
+func unknownID(uid, gid, unmapped int) bool { return uid == unmapped || gid == unmapped }
+
+// explainOwner adds a likely cause to an error about a path, if that path or a
+// directory above it has an owner or group that the user namespace does not know.
+// The kernel shows all such ids as one, which can also be a real id, and the owner
+// need not be why the check failed. So this only adds to the message of a check that
+// failed anyway, and says what it saw. It names neither a path that came from an
+// override nor a directory above one: the redactor hides only the whole path.
+func explainOwner(err error, unmapped int, hidden redactor) error {
+	path := pathOf(err)
+	if hidden.clean(path) != path {
+		return err
+	}
+	for path != "" && !hidden.below(path) {
+		if info, statErr := os.Stat(path); statErr == nil {
+			if u, g := ownerOf(info); unknownID(u, g, unmapped) {
+				return failAt(exitCode(err), path, "%v; note: %s has owner %d:%d, and in this container's user namespace %d usually stands for an id of the host that is not mapped, see \"Rootless Docker\" in the README", err, path, u, g, unmapped)
+			}
+		}
+		if path == filepath.Dir(path) {
+			break
+		}
+		path = filepath.Dir(path)
+	}
+	return err
+}
+
 // readableBy says whether a process with this user and group may read the file.
 // It looks at the file only, not at the directories above it.
 func readableBy(info os.FileInfo, uid, gid int) bool {
@@ -164,7 +202,7 @@ func checkPath(path string, uid, gid int) error {
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
 		info, err := os.Stat(dir)
 		if err != nil {
-			return fail(ExitSecretUnusable, "directory %s cannot be read", dir)
+			return failAt(ExitSecretUnusable, dir, "directory %s cannot be read", dir)
 		}
 		u, g := ownerOf(info)
 		bit := os.FileMode(otherTraverse)
@@ -175,7 +213,7 @@ func checkPath(path string, uid, gid int) error {
 			bit = groupTraverse
 		}
 		if info.Mode().Perm()&bit == 0 {
-			return fail(ExitSecretUnusable, "directory %s cannot be entered by user %d, so %s cannot be read", dir, uid, filepath.Base(path))
+			return failAt(ExitSecretUnusable, dir, "directory %s cannot be entered by user %d, so %s cannot be read", dir, uid, filepath.Base(path))
 		}
 		if dir == filepath.Dir(dir) {
 			return nil
@@ -188,10 +226,10 @@ func checkPath(path string, uid, gid int) error {
 func checkSecret(path string, uid, gid int) error {
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return fail(ExitSecretUnusable, "secret %s is missing", path)
+		return failAt(ExitSecretUnusable, path, "secret %s is missing", path)
 	}
 	if u, _ := ownerOf(info); u != uid {
-		return fail(ExitSecretUnusable, "secret %s has owner %d, expected %d", path, u, uid)
+		return failAt(ExitSecretUnusable, path, "secret %s has owner %d, expected %d", path, u, uid)
 	}
 	if mode := info.Mode().Perm(); mode != secretMode && mode != ownerRead {
 		return fail(ExitSecretUnusable, "secret %s has mode %04o, expected 0600", path, mode)
@@ -266,11 +304,11 @@ func checkCertFiles(files []string, keyFirst bool, l layout, host string, now ti
 	for _, f := range files {
 		// Reading a named pipe would never return.
 		if info, err := os.Stat(f); err != nil || !info.Mode().IsRegular() {
-			return fail(ExitSecretUnusable, "certificate or key file is not a readable file: %s", f)
+			return failAt(ExitSecretUnusable, f, "certificate or key file is not a readable file: %s", f)
 		}
 		b, err := os.ReadFile(f)
 		if err != nil {
-			return fail(ExitSecretUnusable, "certificate or key file cannot be read: %s", f)
+			return failAt(ExitSecretUnusable, f, "certificate or key file cannot be read: %s", f)
 		}
 		// Wherever it lies, a file with a private key in it is a secret.
 		if strings.HasPrefix(f, l.secretsDir+"/") || bytes.Contains(b, []byte(pemKeySuffix+"-----")) {

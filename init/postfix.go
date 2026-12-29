@@ -234,6 +234,12 @@ func (r redactor) clean(msg string) string {
 	return msg
 }
 
+// below says whether a hidden value is a path under dir, so that naming dir would
+// show a part of it.
+func (r redactor) below(dir string) bool {
+	return slices.ContainsFunc(r, func(value string) bool { return strings.HasPrefix(value, dir+"/") })
+}
+
 var unusedParameter = regexp.MustCompile(`([^\s:]+): unused parameter: ([^\s=]+)`)
 
 // postconfRun calls postconf and turns its complaints into an error. Values are

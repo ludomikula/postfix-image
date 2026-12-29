@@ -204,7 +204,7 @@ func (d *Database) readPassword(l layout) error {
 	}
 	b, err := os.ReadFile(file)
 	if err != nil {
-		return fail(ExitSecretUnusable, "secret %s cannot be read", file)
+		return failAt(ExitSecretUnusable, file, "secret %s cannot be read", file)
 	}
 	password := strings.TrimSuffix(string(b), "\n")
 	// Postfix would drop outer white space and end the value at a line break.
@@ -250,14 +250,14 @@ func checkPasswordTarget(d Database, target string, onTmpfs func(string) bool) e
 func checkSQLite(file string, uid, gid int) (string, error) {
 	info, err := os.Stat(file)
 	if err != nil || !info.Mode().IsRegular() || !readableBy(info, uid, gid) {
-		return "", fail(ExitSecretUnusable, "database %s is missing or not readable by user %d", file, uid)
+		return "", failAt(ExitSecretUnusable, file, "database %s is missing or not readable by user %d", file, uid)
 	}
 	if err := checkPath(file, uid, gid); err != nil {
 		return "", err
 	}
 	f, err := os.Open(file)
 	if err != nil {
-		return "", fail(ExitSecretUnusable, "database %s cannot be read", file)
+		return "", failAt(ExitSecretUnusable, file, "database %s cannot be read", file)
 	}
 	defer f.Close()
 	header := make([]byte, sqliteWALOffset+1)
