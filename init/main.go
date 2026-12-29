@@ -23,6 +23,7 @@ const (
 	modeHealthcheck = "healthcheck"
 	baselineDir     = "baseline"
 	checkDirName    = "check"
+	uidMapFile      = "/proc/self/uid_map"
 )
 
 // system is everything run needs from outside, so that tests can replace it.
@@ -34,6 +35,7 @@ type system struct {
 	prefixes func() ([]netip.Prefix, error)
 	now      func() time.Time
 	onTmpfs  func(string) bool
+	remapped func() bool
 	out      io.Writer
 }
 
@@ -61,7 +63,12 @@ func prepare(sys system, target string, starting bool) (s *Settings, eff effecti
 		return s, none, nil, o, err
 	}
 	redact := newRedactor(o)
-	defer func() { err = redactError(err, redact) }()
+	defer func() {
+		if err != nil && sys.remapped() {
+			err = explainOwner(err, l.unmappedID, redact)
+		}
+		err = redactError(err, redact)
+	}()
 
 	// Before anything is rendered: with MySQL the files carry the password.
 	if err := checkPasswordTarget(s.DB, target, sys.onTmpfs); err != nil {
@@ -208,7 +215,7 @@ func checkSecrets(s *Settings, l layout) error {
 			continue
 		}
 		if info, err := os.Stat(f); err != nil || !info.Mode().IsRegular() || !readableBy(info, l.postfixUID, l.postfixGID) {
-			return fail(ExitSecretUnusable, "%s is not a readable file", f)
+			return failAt(ExitSecretUnusable, f, "%s is not a readable file", f)
 		}
 		if err := checkPath(f, l.postfixUID, l.postfixGID); err != nil {
 			return err
@@ -267,7 +274,7 @@ func checkCertificates(e effective, l layout, now time.Time) error {
 		keyFirst := len(list(e.get(s, prefix+"chain_files"))) > 0
 		for _, files := range sets {
 			if err := checkCertFiles(files, keyFirst, l, e.get(s, "myhostname"), now); err != nil {
-				return fail(ExitSecretUnusable, "service %s: %v", s.id(), err)
+				return failAt(ExitSecretUnusable, pathOf(err), "service %s: %v", s.id(), err)
 			}
 		}
 	}
@@ -400,7 +407,8 @@ func main() {
 	syscall.Umask(0o022)
 	sys := system{
 		layout: defaultLayout(), lookup: os.LookupEnv, run: execRunner, listen: net.Listen,
-		prefixes: localPrefixes, now: time.Now, onTmpfs: onTmpfs, out: os.Stdout,
+		prefixes: localPrefixes, now: time.Now, onTmpfs: onTmpfs,
+		remapped: func() bool { return remapped(uidMapFile) }, out: os.Stdout,
 	}
 	code, next := run(sys, os.Args[1:])
 	if code == ExitOK && next != nil {
