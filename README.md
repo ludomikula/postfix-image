@@ -187,6 +187,10 @@ The whole suite also passed on rootless Docker 29.10.1, run by hand with
 with the userland proxy off, a client on another machine of the local network also
 kept its address through a published port (checked by hand).
 
+The release tests use PostgreSQL 18, MySQL 8.4 and MariaDB 11.8. The account
+tests have also passed, by hand, on PostgreSQL 14 and 19, MySQL 9.7, and MariaDB
+10.11 and 12.3.
+
 **Not tested:** the address of a client from the internet, or of one on another
 machine with normal Docker, real blocklists and certificates, IPv6 to the
 internet, other versions of the database servers, and arm64.
