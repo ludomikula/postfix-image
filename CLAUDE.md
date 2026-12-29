@@ -33,6 +33,7 @@ tests/run.sh t08 t29       # selected tests
 NXT_DATABASE=mysql tests/run.sh   # account tests on another database: mysql, mariadb, sqlite
 NXT_PREBUILT=1 tests/run.sh   # test the existing :test and :tools images
 KEEP=1 tests/run.sh t08    # leave the containers up
+tests/rootless.sh          # the suite on a rootless Docker of its own (same arguments, without KEEP and NXT_PREBUILT)
 
 sudo ./prepare-host.sh /srv/mail    # host directories of a deployment
 ```
@@ -43,6 +44,7 @@ Integration suite:
 - `tests/run.sh t26` alone prepares nothing and starts no peers.
 - Test names are matched exactly (`t07` does not run `t07a`). A name that does not run for the chosen database is an error.
 - Only one run at a time: container names, the Compose project `nxtest`, subnets and `postfix-image:*` tags are fixed.
+- `tests/rootless.sh` uses its own Docker daemon, but the same `tests/work`: not beside `run.sh` in one checkout.
 
 ## Architecture
 
